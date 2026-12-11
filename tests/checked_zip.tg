@@ -1,0 +1,49 @@
+"""Verify bounded ZIP extraction using project-owned zipfile fixtures."""
+
+import fs
+import sys
+from hexcodec import hex_to_bytes
+from zip_reader import extract_entry, extract_entry_checked, list_entries
+
+
+def rejected(data: list[int], name: str, limit: int) -> None:
+    try:
+        extract_entry_checked(data, name, limit)
+        assert False
+    except ValueError:
+        pass
+
+
+def _check(row: str) -> bool:
+    fields: list[str] = row.split("|")
+    assert len(fields) == 4
+    print("case", fields[0])
+    data: list[int] = hex_to_bytes(fields[1])
+    name: str = fields[2]
+    if fields[3] == "!":
+        rejected(data, name, 4096)
+        return False
+    reference: list[int] = hex_to_bytes(fields[3])
+    assert extract_entry_checked(data, name, len(reference)) == reference
+    assert extract_entry(data, list_entries(data), name) == reference
+    if len(reference) > 0:
+        rejected(data, name, len(reference) - 1)
+    return True
+
+
+def main(path: str) -> None:
+    rows: list[str] = fs.read_text(path).replace("\r\n", "\n").split("\n")
+    valid: int = 0
+    invalid: int = 0
+    for row in rows:
+        if row != "":
+            if _check(row):
+                valid += 1
+            else:
+                invalid += 1
+    assert valid == 6 and invalid == 10
+    rejected([], "empty", -1)
+    print("PASS six zipfile entries, ten rejections and per-entry output caps")
+
+
+main(sys.argv[len(sys.argv) - 1])

@@ -1,6 +1,16 @@
 # Module map
 
-Generated from the current .tg source tree for **tigr-zip**.
+## Capabilities
+
+Install `tigr-zip` with `daomai install tigr-zip`. Public import `zip_reader` is implemented by `zip_reader.tg`. The source preview imports `crc32`, `deflate` and `hexcodec`. [README examples](README.md#install-and-import)
+
+| Capability | API | Verified targets |
+| --- | --- | --- |
+| Locate the end record and list the central directory | `find_eocd`, `parse_eocd`, `list_entries`, `list_entries_hex` | Windows x64, glibc Linux x64 |
+| Extract validated stored or DEFLATE bytes within a cap | `extract_entry_checked` | Windows x64, glibc Linux x64 |
+| Extract payloads and check stored-entry CRC | `extract_raw`, `extract_entry`, `extract_entry_hex`, `verify_stored_crc` | Windows x64, glibc Linux x64 |
+
+The generated snapshot below predates the checked API and the switch from gzip text conversion to raw DEFLATE.
 
 - Distribution/import identifiers: `zip_reader`
 

@@ -91,3 +91,8 @@ while i2 < len(entries2):
 readme_bytes_deflate = extract_entry(data2, entries2, "readme.md")
 readme_text_deflate = bytes_to_ascii(readme_bytes_deflate, 0, len(readme_bytes_deflate))
 print("readme.md (deflate fixture) matches expected: " + str(readme_text_deflate == expected_readme))
+assert eocd_off >= 0 and len(entries) == 3 and len(entries2) == 3
+assert hello_text == "Hello Tigr ZIP reader!" and verify_stored_crc(data, entries, "hello.txt")
+assert ok_binary and verify_stored_crc(data, entries, "data.bin")
+assert readme_text_stored == expected_readme and readme_text_deflate == expected_readme
+assert len(missing) == 0
