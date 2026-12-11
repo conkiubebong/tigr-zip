@@ -1,7 +1,7 @@
 {
   "name": "tigr-zip",
   "description": "ZIP archives: sans-IO writer (stored, DEFLATE, descriptors, UTF-8, ZIP64), file-backed reader, streaming extraction with zip-slip protection, in-memory reader.",
-  "latest": "v0.1.2",
+  "latest": "v0.2.0",
   "versions": {
     "v0.1.2": {
       "date": "2026-12-11",
@@ -12,6 +12,16 @@
         "tigr-bytesutil": "v0.1.5",
         "tigr-checksums": "v0.1.5",
         "tigr-compression": "v0.1.5"
+      }
+    },
+    "v0.2.0": {
+      "url": "https://github.com/conkiubebong/tigr-zip/releases/download/v0.2.0/tigr-zip-v0.2.0.zip",
+      "sha256": "1418fe89b5cb7eace0f5a2b7b3385e6508cf297deca87ba9dafb5ca24afc25f5",
+      "date": "2026-12-12",
+      "dependencies": {
+        "tigr-deflate": "v0.2.0",
+        "tigr-checksums": "v0.1.5",
+        "tigr-bytesutil": "v0.1.5"
       }
     }
   },
