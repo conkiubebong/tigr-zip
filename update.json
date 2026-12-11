@@ -26,7 +26,13 @@
     }
   },
   "imports": [
-    "zip"
+    "zip_reader",
+    "zip_writer",
+    "zip_file",
+    "zip_safe",
+    "zip_text",
+    "zip_sys",
+    "zip_sys_linux"
   ],
   "verified_targets": [
     "windows-x64",
