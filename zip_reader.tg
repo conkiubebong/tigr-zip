@@ -1,0 +1,341 @@
+# tigr-zip: pure-Tigr ZIP archive READING (no writing).
+#
+# Ported from CPython's `zipfile.py` container-format logic (End Of Central
+# Directory record, central directory entries, local file headers) -- the
+# pure-Python part of zipfile that has nothing to do with zlib. Target use
+# case: DaoMaiViewPhone needs to read `.xapk`/`.apkm`/`.apks` split-APK
+# containers (plain ZIP files holding one or more inner `.apk`/`.obb` files)
+# for staged Android install. See
+# `.scratch/daomaiviewphone_dependency_survey.md` (zip crate row) for context.
+#
+# WIRE REPRESENTATION: binary data is `list[int]` (each element a byte value
+# 0..255), matching the convention already used by tigr-ed25519's sha512.tg
+# (`be_bytes_to_u64(data: list[int], ...)`) rather than the hex-encoded-`str`
+# convention (gap #9 in KNOWN_COMPILER_GAPS.md). `list[int]` has no UTF-8
+# lossiness at all -- it is the right representation for this job, better
+# than hex-str, because every byte is a real integer with no encoding step
+# in or out except at the very edge (the public `read_hex` entry point below
+# accepts a hex `str` since that's how the test driver embeds a real ZIP
+# file's bytes as a source-code literal; a real caller with direct file
+# bytes should use `list[int]` entry points directly once Tigr gets a real
+# `fs.read_bytes`/`fs.read_bytes_hex` primitive -- see new gap note at the
+# bottom of this file and the KNOWN_COMPILER_GAPS.md entry it mirrors).
+#
+# SCOPE / HONEST STATUS (see README.md for the full writeup):
+#   - End-of-central-directory (EOCD) parsing:        DONE, verified on a
+#     real ZIP built by .NET's System.IO.Compression (not a hand fixture).
+#   - Central directory entry parsing (name, method,
+#     sizes, CRC32, local-header offset):             DONE, verified.
+#   - Local file header parsing / raw-entry-bytes
+#     extraction (method 0 "stored"):                 DONE, byte-exact,
+#     verified including binary (non-UTF-8-safe) payloads, CRC32-checked.
+#   - Method 8 "deflate" entries:                      PARTIAL / best-effort.
+#     Tigr has no raw-DEFLATE or zlib builtin. The only compression builtin
+#     is `compression.gzip_decompress`, which (a) expects a *complete gzip
+#     stream* (10-byte header + raw deflate + CRC32+ISIZE trailer), not a
+#     bare deflate stream, and (b) internally calls Rust's
+#     `GzDecoder::read_to_string`, which REQUIRES the decompressed bytes to
+#     be valid UTF-8 -- it traps otherwise. So this module can synthesize a
+#     valid gzip wrapper around a ZIP entry's raw deflate payload (using the
+#     CRC32/uncompressed-size already recorded in the central directory) and
+#     call the builtin, but it only actually works for deflate entries whose
+#     DECOMPRESSED content happens to be valid UTF-8 text (e.g. a JSON
+#     manifest or .md/.txt file inside an xapk). It CANNOT decompress
+#     arbitrary binary deflate payloads (a compressed inner .apk/.obb would
+#     almost certainly not be valid UTF-8) -- see README.md for why this is
+#     probably still fine for the real DaoMaiViewPhone use case.
+
+# NOTE (2026-12-02 audit): `import compression` added here - this module
+# body uses `compression.gzip_decompress` below but, before this edit,
+# never imported that module itself (only the separate
+# `combined_and_verified.tg` test-driver file had `import compression` at
+# its own top). Each module needs its own imports - they are not
+# inherited from whatever file imports it. Pre-existing gap, unrelated to
+# the hex-codec consolidation below; this file could not have run or been
+# imported standalone before this one-line fix either.
+import compression as zip_compression
+
+# ---------------------------------------------------------------------------
+# hex <-> bytes (only needed at the embedding edge -- see module doc above)
+#
+# CONSOLIDATION (2026-12-02 cross-repo duplication audit): this used to be
+# hand-rolled here, byte-for-byte identical to an independent copy in
+# tigr-ed25519. Now imported from the canonical `tigr-bytesutil/
+# hexcodec.tg`, same-directory-copied into this repo as `hexcodec.tg`
+# (KNOWN_COMPILER_GAPS.md gap #24: no cross-directory import yet, so a
+# copy rather than a true cross-repo import). `combined_and_verified.tg`
+# in this directory (the actually-runnable test-driver artifact) inlines
+# the same canonical logic verbatim instead, per its own documented
+# single-file convention - verified still passing all fixture checks
+# after that change; see the audit report.
+# ---------------------------------------------------------------------------
+
+# UPDATE (2026-12-02, real-file pass): the same-directory copy of
+# `hexcodec.tg` has been REMOVED from this repo. `hexcodec` now resolves
+# through TIGR_PATH (tigr-bytesutil, or tigr-deflate's identical copy), so
+# this file needs TIGR_PATH set. The copy had to go because a program that
+# imports both this module and tigr-deflate's `deflate.tg` otherwise loads
+# two `hexcodec.tg` files and fails with E0907 (duplicate top-level names
+# across imported modules). See README.md.
+from hexcodec import hex_to_bytes, bytes_to_hex
+
+# ---------------------------------------------------------------------------
+# little-endian field readers / signature matching
+# ---------------------------------------------------------------------------
+
+def u16le(data: list[int], i: int) -> int:
+    return data[i] + data[i + 1] * 256
+
+def u32le(data: list[int], i: int) -> int:
+    return data[i] + data[i + 1] * 256 + data[i + 2] * 65536 + data[i + 3] * 16777216
+
+def match_sig(data: list[int], i: int, s0: int, s1: int, s2: int, s3: int) -> bool:
+    if i < 0 or i + 4 > len(data):
+        return False
+    return data[i] == s0 and data[i + 1] == s1 and data[i + 2] == s2 and data[i + 3] == s3
+
+def bytes_to_ascii(data: list[int], start: int, length: int) -> str:
+    out = ""
+    i = 0
+    while i < length:
+        out = out + chr(data[start + i])
+        i = i + 1
+    return out
+
+# ---------------------------------------------------------------------------
+# CRC32 (ISO 3309 / ZIP's polynomial 0xEDB88320) -- bitwise, not table-based,
+# so it only ever uses LITERAL shift counts (see KNOWN_COMPILER_GAPS.md #6:
+# wrapping_shl/wrapping_shr with a *variable* shift count crashes the MIR
+# verifier; `>> 1` here is always the literal 1, so this is safe).
+# ---------------------------------------------------------------------------
+
+#
+# UPDATE (2026-12-02 import hygiene pass): the bitwise implementation that
+# lived here (`crc32_update` + a loop) was a second copy of the algorithm
+# tigr-checksums owns, and `crc32_update` collided with tigr-image's
+# function of the same name. `compute_crc32` now delegates to
+# tigr-checksums' table-driven `crc32` (same polynomial, same result).
+
+from crc32 import crc32
+
+def compute_crc32(data: list[int]) -> int:
+    return crc32(data)
+
+# ---------------------------------------------------------------------------
+# ZIP container format
+# ---------------------------------------------------------------------------
+
+class ZipEntry:
+    def __init__(self, name: str, method: int, comp_size: int, uncomp_size: int, crc32: int, local_offset: int):
+        self.name = name
+        self.method = method
+        self.comp_size = comp_size
+        self.uncomp_size = uncomp_size
+        self.crc32 = crc32
+        self.local_offset = local_offset
+
+class EocdInfo:
+    def __init__(self, total_entries: int, cd_size: int, cd_offset: int):
+        self.total_entries = total_entries
+        self.cd_size = cd_size
+        self.cd_offset = cd_offset
+
+# Find the End Of Central Directory record. It has a variable-length comment
+# field after it, so (per the ZIP spec) a reader must scan backward from the
+# end of the file looking for the signature, not assume a fixed position.
+# This mirrors CPython zipfile.py's `_EndRecData`/`_EndRecData64` search
+# (minus Zip64, see gap note below).
+def find_eocd(data: list[int]) -> int:
+    n = len(data)
+    i = n - 22
+    if i < 0:
+        return -1
+    while i >= 0:
+        if match_sig(data, i, 0x50, 0x4b, 0x05, 0x06):
+            return i
+        i = i - 1
+    return -1
+
+def parse_eocd(data: list[int], eocd_off: int) -> EocdInfo:
+    total_entries = u16le(data, eocd_off + 10)
+    cd_size = u32le(data, eocd_off + 12)
+    cd_offset = u32le(data, eocd_off + 16)
+    return EocdInfo(total_entries, cd_size, cd_offset)
+
+# Parse every central directory entry. Returns an empty list if there is no
+# valid EOCD record or the central directory is malformed (signature
+# mismatch partway through) -- callers should treat an empty result as
+# "not a readable ZIP" rather than "a ZIP with zero entries" by separately
+# checking `find_eocd(data) >= 0` if that distinction matters.
+def list_entries(data: list[int]) -> list[ZipEntry]:
+    out: list[ZipEntry] = []
+    eocd_off = find_eocd(data)
+    if eocd_off < 0:
+        return out
+    eocd = parse_eocd(data, eocd_off)
+    pos = eocd.cd_offset
+    total = eocd.total_entries
+    count = 0
+    while count < total:
+        if not match_sig(data, pos, 0x50, 0x4b, 0x01, 0x02):
+            # Malformed central directory: stop here and return what was
+            # parsed so far. Done by ending the loop rather than with an
+            # early `return out` -- see the gap #34 note in README.md.
+            count = total
+            continue
+        method = u16le(data, pos + 10)
+        entry_crc32 = u32le(data, pos + 16)
+        comp_size = u32le(data, pos + 20)
+        uncomp_size = u32le(data, pos + 24)
+        name_len = u16le(data, pos + 28)
+        extra_len = u16le(data, pos + 30)
+        comment_len = u16le(data, pos + 32)
+        local_offset = u32le(data, pos + 42)
+        name = bytes_to_ascii(data, pos + 46, name_len)
+        out.append(ZipEntry(name, method, comp_size, uncomp_size, entry_crc32, local_offset))
+        pos = pos + 46 + name_len + extra_len + comment_len
+        count = count + 1
+    return out
+
+def find_entry_index(entries: list[ZipEntry], name: str) -> int:
+    i = 0
+    n = len(entries)
+    while i < n:
+        if entries[i].name == name:
+            return i
+        i = i + 1
+    return -1
+
+# Extract an entry's RAW (still-compressed, if method != 0) bytes straight
+# out of its local file header, which is CPython zipfile.py's
+# `_SharedFile`/`ZipExtFile` path before decompression is applied.
+#
+# Takes plain scalar fields rather than a `ZipEntry` (2026-12-02 import
+# hygiene pass, ported from combined_and_verified.tg): binding a `ZipEntry`
+# out of a `list[ZipEntry]` by index (`entry = entries[idx]`) is rejected
+# with E0650, which made extract_entry/verify_stored_crc below uncompilable
+# as soon as another file imported them. `entries[idx].field` is fine.
+def extract_raw(data: list[int], local_offset: int, comp_size: int) -> list[int]:
+    lfh = local_offset
+    name_len = u16le(data, lfh + 26)
+    extra_len = u16le(data, lfh + 28)
+    data_start = lfh + 30 + name_len + extra_len
+    out: list[int] = []
+    i = 0
+    while i < comp_size:
+        out.append(data[data_start + i])
+        i = i + 1
+    return out
+
+# ---------------------------------------------------------------------------
+# base64 (needed only to call the existing `compression.gzip_decompress`
+# builtin for method-8/deflate entries -- see module doc). Tigr has no
+# base64 builtin exposed to .tg code (checked tigr_sema/src/call.rs: no
+# "base64" module wiring), so this is a small from-scratch RFC 4648 encoder.
+# ---------------------------------------------------------------------------
+
+# UPDATE (2026-12-02 import hygiene pass): the from-scratch RFC 4648 encoder
+# that lived here duplicated tigr-base64's; it now comes from there.
+from base64 import b64_encode
+# Wrap a raw deflate payload (as stored in a ZIP entry, method 8) in a
+# minimal valid gzip container, using the CRC32/uncompressed-size already
+# known from the central directory record -- so the builtin's own trailer
+# check (if any) is satisfied by construction rather than guessed.
+def wrap_as_gzip(raw: list[int], crc32_val: int, uncomp_size: int) -> list[int]:
+    out: list[int] = []
+    out.append(0x1f)
+    out.append(0x8b)
+    out.append(0x08)  # CM = deflate
+    out.append(0x00)  # FLG = none
+    out.append(0x00)
+    out.append(0x00)
+    out.append(0x00)
+    out.append(0x00)  # MTIME = 0
+    out.append(0x00)  # XFL
+    out.append(0xff)  # OS = unknown
+    for b in raw:
+        out.append(b)
+    out.append(crc32_val & 0xFF)
+    out.append((crc32_val >> 8) & 0xFF)
+    out.append((crc32_val >> 16) & 0xFF)
+    out.append((crc32_val >> 24) & 0xFF)
+    usize = uncomp_size & 0xFFFFFFFF
+    out.append(usize & 0xFF)
+    out.append((usize >> 8) & 0xFF)
+    out.append((usize >> 16) & 0xFF)
+    out.append((usize >> 24) & 0xFF)
+    return out
+
+# Convert a decompressed Tigr `str` back into a byte list, ASCII-only. This
+# is the weak link in the deflate path: Tigr `str` is a Unicode-codepoint
+# string, not a raw byte buffer, so round-tripping non-ASCII UTF-8 content
+# byte-for-byte is not attempted here (out of scope for the DaoMaiViewPhone
+# use case, which only needs this path for ASCII-ish text manifests, if at
+# all -- see README.md). Traps-by-construction (via `ord`) rather than
+# silently corrupting data if it ever sees a non-ASCII character.
+def ascii_str_to_bytes(s: str) -> list[int]:
+    out: list[int] = []
+    for c in s:
+        out.append(ord(c))
+    return out
+
+# Extract and fully decompress a named entry's bytes. Returns an empty list
+# if the entry is not found. For method 0 (stored), this is a byte-exact,
+# CRC32-verified round trip of real binary data. For method 8 (deflate),
+# this round-trips through `compression.gzip_decompress` and only succeeds
+# if the decompressed content is valid UTF-8 (ASCII in practice, given
+# `ascii_str_to_bytes` above) -- it will trap on genuinely binary deflate
+# content. Any other compression method (e.g. 12/BZIP2, 14/LZMA -- not used
+# by ordinary zip/xapk tooling in practice) is not supported at all.
+def extract_entry(data: list[int], entries: list[ZipEntry], name: str) -> list[int]:
+    idx = find_entry_index(entries, name)
+    if idx < 0:
+        return []
+    method = entries[idx].method
+    comp_size = entries[idx].comp_size
+    local_offset = entries[idx].local_offset
+    raw = extract_raw(data, local_offset, comp_size)
+    if method == 0:
+        return raw
+    if method == 8:
+        entry_crc32 = entries[idx].crc32
+        uncomp_size = entries[idx].uncomp_size
+        gz = wrap_as_gzip(raw, entry_crc32, uncomp_size)
+        b64 = b64_encode(gz)
+        text = zip_compression.gzip_decompress(b64)
+        return ascii_str_to_bytes(text)
+    return []
+
+# Verify a STORED (method 0) entry's bytes against the CRC32 recorded in the
+# central directory -- the integrity check CPython's zipfile.py performs
+# via `ZipExtFile._update_crc` as it reads each entry.
+def verify_stored_crc(data: list[int], entries: list[ZipEntry], name: str) -> bool:
+    idx = find_entry_index(entries, name)
+    if idx < 0:
+        return False
+    method = entries[idx].method
+    if method != 0:
+        return False
+    comp_size = entries[idx].comp_size
+    local_offset = entries[idx].local_offset
+    entry_crc32 = entries[idx].crc32
+    raw = extract_raw(data, local_offset, comp_size)
+    return compute_crc32(raw) == entry_crc32
+
+# ---------------------------------------------------------------------------
+# Convenience entry points taking the whole archive as a hex `str` (used by
+# the test driver, since Tigr's `fs` module currently has NO file-reading
+# primitive at all -- see new gap noted at the bottom of this file -- so a
+# real caller cannot yet do `fs.read_bytes("foo.xapk")`; once that lands,
+# callers should go through `list_entries`/`extract_entry` directly with
+# real `list[int]` bytes instead of hex-round-tripping like this).
+# ---------------------------------------------------------------------------
+
+def list_entries_hex(archive_hex: str) -> list[ZipEntry]:
+    return list_entries(hex_to_bytes(archive_hex))
+
+def extract_entry_hex(archive_hex: str, name: str) -> str:
+    data = hex_to_bytes(archive_hex)
+    entries = list_entries(data)
+    raw = extract_entry(data, entries, name)
+    return bytes_to_hex(raw)

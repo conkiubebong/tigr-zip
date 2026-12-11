@@ -1,0 +1,93 @@
+# Test for the SPLIT zip_reader.tg module, added by the 2026-12-02 import
+# hygiene pass: the same two embedded real-tool fixtures and the same checks
+# (and output) as the historical single-file combined_and_verified.tg, but
+# importing zip_reader.tg instead of inlining it. Run from this directory:
+#
+#   $env:TIGR_PATH = "<new-repos>\tigr-bytesutil;<new-repos>\tigr-checksums"
+#   tigr run test_zip_reader.tg
+
+from zip_reader import find_eocd, list_entries, extract_entry, verify_stored_crc, bytes_to_ascii
+from hexcodec import hex_to_bytes
+# -----------------------------------------------------------------------
+# Test driver against TWO real-tool-produced fixtures:
+#   fixture_stored_hex  -- built by Windows' real `tar.exe` (bsdtar 3.5.2,
+#     `tar -a -c --options zip:compression=store`): hello.txt/data.bin/
+#     readme.md, ALL as genuine ZIP method-0 "stored" entries (verified by
+#     raw byte inspection before embedding: method field == 0 for all
+#     three local headers). This exercises the fully-supported, byte-exact,
+#     CRC32-verified path, including real binary (non-UTF-8) content.
+#   fixture_deflate_hex -- built by .NET's System.IO.Compression.ZipArchive
+#     (CreateEntry, both NoCompression and Optimal levels): discovered
+#     while building this fixture that .NET's ZipArchive ALWAYS emits ZIP
+#     method 8 ("deflate"), even for "NoCompression" entries (it just picks
+#     uncompressed deflate blocks, which still carry deflate framing/
+#     overhead -- comp_size ends up slightly LARGER than uncomp_size, e.g.
+#     27 vs 22 bytes for a 22-byte input) -- there's no public API in
+#     System.IO.Compression to emit a true method-0 entry. This exercises
+#     the best-effort gzip-wrapper deflate path for an ASCII-text entry.
+# -----------------------------------------------------------------------
+
+fixture_stored_hex = "504b03040a0008000000acbb815d0000000016000000160000000900200068656c6c6f2e74787455540d0007e4f50e6be4f50e6be4f50e6b75780b00010400000000040000000048656c6c6f2054696772205a49502072656164657221504b0708bc4add211600000016000000504b03040a0008000000acbb815d00000000000100000001000008002000646174612e62696e55540d0007e4f50e6be4f50e6be4f50e6b75780b000104000000000400000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff504b0708738c05290001000000010000504b03040a0008000000acbb815d00000000680100006801000009002000726561646d652e6d6455540d0007e4f50e6be4f50e6be4f50e6b75780b000104000000000400000000546869732069732061206465666c61746520636f6d7072657373656420656e7472792e20546869732069732061206465666c61746520636f6d7072657373656420656e7472792e20546869732069732061206465666c61746520636f6d7072657373656420656e7472792e20546869732069732061206465666c61746520636f6d7072657373656420656e7472792e20546869732069732061206465666c61746520636f6d7072657373656420656e7472792e20546869732069732061206465666c61746520636f6d7072657373656420656e7472792e20546869732069732061206465666c61746520636f6d7072657373656420656e7472792e20546869732069732061206465666c61746520636f6d7072657373656420656e7472792e20546869732069732061206465666c61746520636f6d7072657373656420656e7472792e20546869732069732061206465666c61746520636f6d7072657373656420656e7472792e20504b070882c327ef6801000068010000504b01020a030a0008000000acbb815dbc4add211600000016000000090020000000000000000000b6810000000068656c6c6f2e74787455540d0007e4f50e6be4f50e6be4f50e6b75780b000104000000000400000000504b01020a030a0008000000acbb815d738c05290001000000010000080020000000000000000000b6816d000000646174612e62696e55540d0007e4f50e6be4f50e6be4f50e6b75780b000104000000000400000000504b01020a030a0008000000acbb815d82c327ef6801000068010000090020000000000000000000b681c3010000726561646d652e6d6455540d0007e4f50e6be4f50e6be4f50e6b75780b000104000000000400000000504b0506000000000300030004010000820300000000"
+
+fixture_deflate_hex = "504b03041400000008000abb815dbc4add211b000000160000000900000068656c6c6f2e747874011600e9ff48656c6c6f2054696772205a49502072656164657221504b03041400000008000abb815d738c0529050100000001000008000000646174612e62696e010001fffe000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff504b03041400000008000abb815d82c327ef2a0000006801000009000000726561646d652e6d640bc9c82c5600a2448594d4b49cc4925485e4fcdc82a2d4e2e2d41485d4bc92a24a3d8590513514ab0100504b010214001400000008000abb815dbc4add211b0000001600000009000000000000000000000000000000000068656c6c6f2e747874504b010214001400000008000abb815d738c05290501000000010000080000000000000000000000000042000000646174612e62696e504b010214001400000008000abb815d82c327ef2a0000006801000009000000000000000000000000006d010000726561646d652e6d64504b05060000000003000300a4000000be0100000000"
+
+data = hex_to_bytes(fixture_stored_hex)
+print("stored-fixture archive byte length: " + str(len(data)))
+
+eocd_off = find_eocd(data)
+print("stored-fixture eocd found: " + str(eocd_off >= 0))
+
+entries = list_entries(data)
+print("stored-fixture entry count: " + str(len(entries)))
+
+i = 0
+while i < len(entries):
+    print("stored-fixture entry " + str(i) + ": " + entries[i].name + " method=" + str(entries[i].method) + " comp_size=" + str(entries[i].comp_size) + " uncomp_size=" + str(entries[i].uncomp_size))
+    i = i + 1
+
+# --- hello.txt: genuine ZIP method-0 "stored", ASCII text ---
+hello_bytes = extract_entry(data, entries, "hello.txt")
+hello_text = bytes_to_ascii(hello_bytes, 0, len(hello_bytes))
+print("hello.txt text: " + hello_text)
+print("hello.txt matches expected: " + str(hello_text == "Hello Tigr ZIP reader!"))
+print("hello.txt crc32 ok: " + str(verify_stored_crc(data, entries, "hello.txt")))
+
+# --- data.bin: genuine ZIP method-0 "stored", binary (all 256 byte values) ---
+data_bytes = extract_entry(data, entries, "data.bin")
+print("data.bin length: " + str(len(data_bytes)))
+ok_binary = True
+j = 0
+while j < 256:
+    if data_bytes[j] != j:
+        ok_binary = False
+    j = j + 1
+print("data.bin byte-exact (all 256 values 0..255 in order): " + str(ok_binary))
+print("data.bin crc32 ok: " + str(verify_stored_crc(data, entries, "data.bin")))
+
+# --- readme.md from the stored fixture: also genuinely method 0 there ---
+readme_bytes_stored = extract_entry(data, entries, "readme.md")
+readme_text_stored = bytes_to_ascii(readme_bytes_stored, 0, len(readme_bytes_stored))
+expected_readme = ""
+rep_i = 0
+while rep_i < 10:
+    expected_readme = expected_readme + "This is a deflate compressed entry. "
+    rep_i = rep_i + 1
+print("readme.md (stored fixture) matches expected: " + str(readme_text_stored == expected_readme))
+print("readme.md (stored fixture) crc32 ok: " + str(verify_stored_crc(data, entries, "readme.md")))
+
+# --- not-found entry ---
+missing = extract_entry(data, entries, "does-not-exist.txt")
+print("missing entry returns empty: " + str(len(missing) == 0))
+
+# --- deflate fixture: readme.md is genuinely method 8 here (ASCII text,
+#     best-effort gzip-wrapper path) ---
+data2 = hex_to_bytes(fixture_deflate_hex)
+entries2 = list_entries(data2)
+print("deflate-fixture entry count: " + str(len(entries2)))
+i2 = 0
+while i2 < len(entries2):
+    print("deflate-fixture entry " + str(i2) + ": " + entries2[i2].name + " method=" + str(entries2[i2].method))
+    i2 = i2 + 1
+readme_bytes_deflate = extract_entry(data2, entries2, "readme.md")
+readme_text_deflate = bytes_to_ascii(readme_bytes_deflate, 0, len(readme_bytes_deflate))
+print("readme.md (deflate fixture) matches expected: " + str(readme_text_deflate == expected_readme))

@@ -1,0 +1,25 @@
+{
+  "name": "tigr-zip",
+  "description": "List and extract entries from in-memory ZIP archives.",
+  "latest": "v0.1.2",
+  "versions": {
+    "v0.1.2": {
+      "date": "2026-12-11",
+      "sha256": "80a6cacec96b939e227a1e1ad0259a43e27d79f636fc7887dd76339b78c2f8eb",
+      "url": "https://github.com/conkiubebong/tigr-zip/releases/download/v0.1.2/tigr-zip-v0.1.2.zip",
+      "dependencies": {
+        "tigr-base64": "v0.1.5",
+        "tigr-bytesutil": "v0.1.5",
+        "tigr-checksums": "v0.1.5",
+        "tigr-compression": "v0.1.5"
+      }
+    }
+  },
+  "imports": [
+    "zip_reader"
+  ],
+  "verified_targets": [
+    "windows-x64",
+    "linux-x64"
+  ]
+}
