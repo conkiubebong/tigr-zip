@@ -17,7 +17,7 @@ crate (see README, Origin).
 
 from crc32 import crc32_update
 from deflate_encoder import Deflater, deflater
-from zip_text import utf8_encode, is_ascii
+from zip.zip_text import utf8_encode, is_ascii
 
 METHOD_STORED: int = 0
 METHOD_DEFLATE: int = 8

@@ -21,10 +21,10 @@ Written from the PKWARE APPNOTE; Go archive/zip (base offset, ZIP64 rules) and t
 
 from crc32 import crc32_update
 from deflate import Inflater, inflater
-from zip_safe import enclosed_name
-from zip_text import utf8_decode, utf8_encode, is_valid_utf8, latin1_decode
-from zip_writer import ZipWriter, METHOD_STORED, METHOD_DEFLATE
-from zip_sys import (
+from zip.zip_safe import enclosed_name
+from zip.zip_text import utf8_decode, utf8_encode, is_valid_utf8, latin1_decode
+from zip.zip_writer import ZipWriter, METHOD_STORED, METHOD_DEFLATE
+from zip.zip_sys import (
     SYS_NAME, sys_open_read, sys_create, sys_size, sys_read_at, sys_write, sys_close, sys_mkdir,
     sys_is_dir,
 )
