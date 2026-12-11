@@ -1,0 +1,9 @@
+"""File-backed ZIP: ZipFile (ranged reads, never loads the archive), EntryReader, Extractor, ZipFileWriter.
+
+Needs the `zip_sys` layer; see README ("Platforms"). The sans-IO writer is in `zip_writer`.
+"""
+
+from tigrzip._file import (
+    ZipFile, ZipFileEntry, EntryReader, Extractor, ZipFileWriter, open_bytes, extract_zip,
+    make_dirs, unix_from_dos,
+)

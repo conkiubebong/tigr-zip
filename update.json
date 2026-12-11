@@ -1,6 +1,6 @@
 {
   "name": "tigr-zip",
-  "description": "List and extract entries from in-memory ZIP archives.",
+  "description": "ZIP archives: sans-IO writer (stored, DEFLATE, descriptors, UTF-8, ZIP64), file-backed reader, streaming extraction with zip-slip protection, in-memory reader.",
   "latest": "v0.1.2",
   "versions": {
     "v0.1.2": {
@@ -16,7 +16,13 @@
     }
   },
   "imports": [
-    "zip_reader"
+    "zip_reader",
+    "zip_writer",
+    "zip_file",
+    "zip_safe",
+    "zip_text",
+    "zip_sys",
+    "zip_sys_linux"
   ],
   "verified_targets": [
     "windows-x64",

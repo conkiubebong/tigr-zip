@@ -1,0 +1,443 @@
+"""tigr-zip 0.2 unit tests: writer, file-backed reader, ZIP64, streaming, errors, zip-slip, files on disk.
+
+Build and run natively (the file layer uses FFI, so `daomai run` cannot execute it):
+    daomai build tests/test_zip.tg --path . --path <deps> -o test_zip && ./test_zip
+See tests/run_tests.ps1 for the full command line.
+"""
+
+import fs
+import sys
+from crc32 import crc32_update
+from zip_writer import ZipWriter, build_zip, dos_datetime, METHOD_STORED, METHOD_DEFLATE
+from zip_file import (
+    ZipFile, ZipFileEntry, EntryReader, Extractor, ZipFileWriter, open_bytes, extract_zip, make_dirs,
+    unix_from_dos,
+)
+from zip_safe import enclosed_name, safe_join, link_is_safe
+from zip_text import utf8_encode
+from zip_sys import sys_open_read, sys_size, sys_close, sys_is_dir, SYS_NAME
+
+checks: list[int] = [0]
+
+
+def check(ok: bool, label: str) -> None:
+    checks[0] += 1
+    if not ok:
+        print("FAIL: " + label)
+        sys.exit(1)
+
+
+def body(n: int, seed: int) -> list[int]:
+    out: list[int] = []
+    for i in range(n):
+        out.append((seed * 131 + i * 7 + (i >> 8) * 13) & 255)
+    return out
+
+
+def rejects_open(archive: list[int]) -> bool:
+    try:
+        z: ZipFile = open_bytes(archive)
+    except ValueError:
+        return True
+    return False
+
+
+def rejects_read(archive: list[int], index: int) -> bool:
+    try:
+        z: ZipFile = open_bytes(archive)
+        d: list[int] = z.read(index, 1099511627776)
+    except ValueError:
+        return True
+    return False
+
+
+def u32at(d: list[int], i: int) -> int:
+    return d[i] + d[i + 1] * 256 + d[i + 2] * 65536 + d[i + 3] * 16777216
+
+
+def find_sig(d: list[int], b2: int, b3: int, from_at: int) -> int:
+    i: int = from_at
+    while i + 4 <= len(d):
+        if d[i] == 80 and d[i + 1] == 75 and d[i + 2] == b2 and d[i + 3] == b3:
+            return i
+        i += 1
+    return -1
+
+
+def put_le(d: list[int], at: int, v: int, n: int) -> None:
+    for i in range(n):
+        d[at + i] = (v >> (8 * i)) & 255
+
+
+# ------------------------------------------------------------------ time ---
+
+def test_time() -> None:
+    t: list[int] = dos_datetime(1700000000)
+    check(unix_from_dos(t[0], t[1]) == 1700000000, "dos roundtrip even second")
+    check(unix_from_dos(dos_datetime(1700000001)[0], dos_datetime(1700000001)[1]) == 1700000000, "dos rounds down")
+    check(dos_datetime(0) == [0, 33], "before 1980")
+    check(unix_from_dos(0, 33) == 315532800, "1980-01-01")
+    check(dos_datetime(5000000000) == [48064, 65439], "after 2107 is clamped")
+    check(unix_from_dos(dos_datetime(4354819198)[0], dos_datetime(4354819198)[1]) == 4354819198, "2107-12-31 23:59:58")
+    check(unix_from_dos(dos_datetime(951782400)[0], dos_datetime(951782400)[1]) == 951782400, "leap day 2000-02-29")
+    check(unix_from_dos(0, 0) == 0, "invalid date is 0")
+
+
+# -------------------------------------------------------------- roundtrip ---
+
+def test_roundtrip_memory() -> None:
+    w: ZipWriter = ZipWriter(False, -1)
+    a: list[int] = []
+    a.extend(w.add("a.txt", [104, 105], METHOD_DEFLATE, 1700000000, 0))
+    a.extend(w.add_dir("d", 1700000002, 0))
+    a.extend(w.add("d/b.bin", body(100000, 3), METHOD_DEFLATE, 1700000002, 384))
+    a.extend(w.add("c.bin", body(1000, 4), METHOD_STORED, 1700000004, 420))
+    a.extend(w.add("empty", [], METHOD_STORED, 1700000006, 420))
+    a.extend(w.finish("a comment"))
+    check(w.offset == len(a), "writer offset equals output length")
+    z: ZipFile = open_bytes(a)
+    check(len(z.entries) == 5, "five entries")
+    check(z.comment == "a comment", "comment")
+    check(not z.zip64, "no zip64 for a small archive")
+    check(z.entries[0].name == "a.txt" and z.entries[1].name == "d/" and z.entries[1].is_dir(), "names and dir")
+    check(z.entries[2].permissions() == 384 and z.entries[3].permissions() == 420 and z.entries[1].permissions() == 493, "modes")
+    check(z.entries[0].mtime == 1700000000 and z.entries[2].mtime == 1700000002, "mtime from the timestamp extra")
+    check(z.read(0, 100) == [104, 105], "read a.txt")
+    check(z.read(2, 1000000) == body(100000, 3), "read deflated 100000")
+    check(z.read(3, 1000000) == body(1000, 4), "read stored")
+    check(len(z.read(4, 10)) == 0, "read empty")
+    check(z.entries[2].comp_size < 2000, "deflate compressed the pattern")
+    check(z.find("c.bin") == 3 and z.find("nope") == -1, "find")
+    check(rejects_read(a, 2) == False, "no rejection of the good archive")
+    try:
+        z.read(2, 99)
+        check(False, "size cap")
+    except ValueError:
+        check(True, "size cap")
+
+
+def test_streaming() -> None:
+    data: list[int] = body(300000, 9)
+    for method in [0, 8]:
+        w: ZipWriter = ZipWriter(False, 6)
+        a: list[int] = w.begin_file("s.bin", method, 1700000000, 0, False)
+        at: int = 0
+        while at < len(data):
+            n: int = 7777
+            if at + n > len(data):
+                n = len(data) - at
+            a.extend(w.write(data[at:at + n]))
+            at += n
+        a.extend(w.end_file())
+        a.extend(w.finish(""))
+        z: ZipFile = open_bytes(a)
+        check((z.entries[0].flags & 8) == 8, "descriptor flag method " + str(method))
+        check(z.read(0, 1000000) == data, "streamed entry reads back method " + str(method))
+    # a streaming entry that is closed with no data
+    w2: ZipWriter = ZipWriter(False, -1)
+    b: list[int] = w2.begin_file("e", 8, 1700000000, 0, False)
+    b.extend(w2.end_file())
+    b.extend(w2.finish(""))
+    check(len(open_bytes(b).read(0, 1)) == 0, "empty streamed deflate entry")
+    # states
+    w3: ZipWriter = ZipWriter(False, -1)
+    w3.begin_file("x", 0, 0, 0, False)
+    try:
+        w3.finish("")
+        check(False, "finish with an open entry")
+    except ValueError:
+        check(True, "finish with an open entry")
+    try:
+        w3.add("y", [], 0, 0, 0)
+        check(False, "add with an open entry")
+    except ValueError:
+        check(True, "add with an open entry")
+
+
+def test_utf8_names() -> None:
+    names: list[str] = ["plain.txt", "d/" + chr(252) + chr(239) + "-" + chr(21517) + chr(21069) + ".txt", chr(128512) + ".txt"]
+    bodies: list[list[int]] = [[1], [2], [3]]
+    a: list[int] = build_zip(names, bodies, 8, 1700000000)
+    z: ZipFile = open_bytes(a)
+    check(z.entries[1].name == names[1] and z.entries[2].name == names[2], "utf-8 names")
+    check((z.entries[0].flags & 2048) == 0 and (z.entries[1].flags & 2048) == 2048, "language flag only when needed")
+    check(z.find(names[2]) == 2, "find a non-BMP name")
+    # a non-UTF-8 name without the flag is read as Latin-1
+    raw: ZipWriter = ZipWriter(False, -1)
+    r: list[int] = raw.add("abc", [1], 0, 0, 0)
+    r.extend(raw.finish(""))
+    p: int = find_sig(r, 1, 2, 0)
+    q: int = find_sig(r, 3, 4, 0)
+    r[q + 30] = 233
+    r[p + 46] = 233
+    check(open_bytes(r).entries[0].name == chr(233) + "bc", "latin-1 fallback")
+
+
+def test_zip64() -> None:
+    w: ZipWriter = ZipWriter(True, -1)
+    a: list[int] = []
+    a.extend(w.add("a.txt", body(1000, 1), METHOD_DEFLATE, 1700000000, 0))
+    a.extend(w.add_dir("d", 1700000002, 0))
+    a.extend(w.begin_file("s.bin", METHOD_DEFLATE, 1700000004, 0, False))
+    a.extend(w.write(body(5000, 2)))
+    a.extend(w.end_file())
+    a.extend(w.finish("z"))
+    z: ZipFile = open_bytes(a)
+    check(z.zip64, "end record is ZIP64")
+    check(find_sig(a, 6, 6, 0) > 0 and find_sig(a, 6, 7, 0) > 0, "zip64 end record and locator present")
+    check(z.read(0, 100000) == body(1000, 1) and z.read(2, 100000) == body(5000, 2), "zip64 entries read back")
+    check(z.entries[0].size == 1000, "zip64 extra carries the size")
+    check(z.comment == "z", "comment survives zip64")
+    # 70000 entries: more than the 16-bit count
+    names: list[str] = []
+    bodies: list[list[int]] = []
+    for i in range(70000):
+        names.append("n" + str(i))
+        bodies.append([])
+    m: list[int] = build_zip(names, bodies, 0, 1700000000)
+    zm: ZipFile = open_bytes(m)
+    check(zm.zip64 and len(zm.entries) == 70000, "70000 entries need ZIP64")
+    check(zm.entries[69999].name == "n69999", "last of 70000")
+
+
+def test_errors() -> None:
+    w: ZipWriter = ZipWriter(False, -1)
+    a: list[int] = w.add("a.bin", body(2000, 1), METHOD_DEFLATE, 1700000000, 0)
+    a.extend(w.add("b.bin", body(500, 2), METHOD_STORED, 1700000000, 0))
+    a.extend(w.finish(""))
+    check(rejects_open([]) and rejects_open([80, 75, 5, 6]) and rejects_open(body(100, 1)), "not a zip")
+    check(rejects_open(a[0:len(a) - 5]), "cut end record")
+    check(rejects_open(a[0:len(a) // 2]), "half an archive")
+    # flip a data byte: stored entry must fail the CRC
+    b: list[int] = a[:]
+    start: int = 30 + 5 + 0
+    q: int = find_sig(b, 3, 4, 1)
+    b[q + 30 + 5 + 10] = (b[q + 30 + 5 + 10] + 1) & 255
+    check(rejects_read(b, 1), "bad CRC on a stored entry")
+    check(not rejects_read(b, 0), "other entries stay readable")
+    # wrong declared size: smaller (bomb) and larger
+    c: list[int] = a[:]
+    p: int = find_sig(c, 1, 2, 0)
+    put_le(c, p + 24, 100, 4)
+    check(rejects_read(c, 0), "declared size smaller than the data")
+    d: list[int] = a[:]
+    put_le(d, p + 24, 5000, 4)
+    check(rejects_read(d, 0), "declared size larger than the data")
+    # bad crc in the directory
+    e: list[int] = a[:]
+    put_le(e, p + 16, 12345, 4)
+    check(rejects_read(e, 0), "bad CRC in the directory")
+    # encrypted flag and unknown method
+    f: list[int] = a[:]
+    put_le(f, p + 8, 1, 2)
+    check(rejects_read(f, 0), "encrypted entry refused")
+    g: list[int] = a[:]
+    put_le(g, p + 10, 12, 2)
+    check(rejects_read(g, 0), "bzip2 method refused")
+    # local header method differs from the directory
+    h: list[int] = a[:]
+    put_le(h, 8, 0, 2)
+    check(rejects_read(h, 0), "local method mismatch")
+    # data offset beyond the archive
+    i2: list[int] = a[:]
+    put_le(i2, p + 42, 100000, 4)
+    check(rejects_read(i2, 0), "local offset outside the archive")
+    # directory entry count larger than what fits
+    j: list[int] = a[:]
+    e0: int = find_sig(j, 5, 6, 0)
+    put_le(j, e0 + 10, 9000, 2)
+    put_le(j, e0 + 8, 9000, 2)
+    check(rejects_open(j), "too many entries for the directory")
+    # multi-disk
+    k: list[int] = a[:]
+    put_le(k, e0 + 4, 1, 2)
+    check(rejects_open(k), "multi-disk refused")
+    # truncated deflate stream: cut the compressed size
+    l: list[int] = a[:]
+    put_le(l, p + 20, 10, 4)
+    check(rejects_read(l, 0), "truncated deflate data")
+
+
+def test_prefix_and_comment() -> None:
+    w: ZipWriter = ZipWriter(False, -1)
+    a: list[int] = w.add("a.txt", body(300, 1), METHOD_DEFLATE, 1700000000, 0)
+    a.extend(w.finish("trailing note"))
+    pre: list[int] = body(1234, 77)
+    pre.extend(a)
+    z: ZipFile = open_bytes(pre)
+    check(z.read(0, 1000) == body(300, 1), "archive with data in front (self-extractor)")
+    check(z.comment == "trailing note", "comment")
+    # bytes that look like an end record inside the comment do not fool the search
+    w2: ZipWriter = ZipWriter(False, -1)
+    b: list[int] = w2.add("x", [7], 0, 0, 0)
+    b.extend(w2.finish("PK" + chr(5) + chr(6) + "fake"))
+    check(open_bytes(b).read(0, 10) == [7], "fake end record in the comment")
+
+
+# --------------------------------------------------------------- zip-slip ---
+
+def test_safe_names() -> None:
+    check(enclosed_name("a/b.txt") == "a/b.txt", "plain")
+    check(enclosed_name("a/./b//c") == "a/b/c", "dots and empty parts")
+    check(enclosed_name("a/../b") == "b", "inner dotdot")
+    check(enclosed_name("../x") == "", "dotdot first")
+    check(enclosed_name("a/../../x") == "", "dotdot climbs out")
+    check(enclosed_name("/etc/passwd") == "", "absolute")
+    check(enclosed_name("\\\\server\\share\\x") == "", "unc")
+    check(enclosed_name("C:\\x") == "" and enclosed_name("c:/x") == "", "drive letter")
+    check(enclosed_name("a\\..\\..\\x") == "", "backslash dotdot")
+    check(enclosed_name("") == "" and enclosed_name("a" + chr(0) + "b") == "", "empty and NUL")
+    check(enclosed_name("./") == ".", "root itself")
+    check(safe_join("out", "a/b") == "out/a/b" and safe_join("out", "../b") == "", "safe_join")
+    check(link_is_safe("a/l", "b", False) and not link_is_safe("a/l", "../../x", False) and not link_is_safe("l", "/x", False), "link_is_safe")
+
+
+def workdir() -> str:
+    return "zip_test_work"
+
+
+def test_extract_slip() -> None:
+    root: str = workdir()
+    check(make_dirs(root), "workdir")
+    names: list[str] = ["ok.txt", "../evil.txt", "/abs_evil.txt", "a/../../evil2.txt", "good/../fine.txt", "C:\\evil3.txt"]
+    bodies: list[list[int]] = [[1], [2], [3], [4], [5], [6]]
+    a: list[int] = build_zip(names, bodies, 0, 1700000000)
+    path: str = root + "/slip.zip"
+    fs.write_bytes(path, a)
+    # strict: refuses on the first unsafe name, writes nothing outside
+    dest: str = root + "/slip_out"
+    x: Extractor = Extractor(dest, True)
+    zf: ZipFile = ZipFile(path)
+    raised: bool = False
+    try:
+        x.extract_all(zf)
+    except ValueError:
+        raised = True
+    zf.close()
+    check(raised, "strict extraction raises on zip-slip")
+    check(not exists(root + "/evil.txt") and not exists(dest + "/../evil.txt"), "nothing written outside (strict)")
+    # lenient: skips unsafe names, extracts the rest
+    dest2: str = root + "/slip_out2"
+    y: Extractor = Extractor(dest2, False)
+    zf2: ZipFile = ZipFile(path)
+    y.extract_all(zf2)
+    zf2.close()
+    check(len(y.skipped) >= 3, "lenient run reports skipped names")
+    check(exists(dest2 + "/ok.txt") and exists(dest2 + "/fine.txt"), "safe names extracted")
+    check(not exists(root + "/evil.txt") and not exists(root + "/evil2.txt") and not exists(root + "/abs_evil.txt"), "nothing written outside (lenient)")
+
+
+def exists(path: str) -> bool:
+    h: int = sys_open_read(path)
+    if h == -1:
+        return sys_is_dir(path)
+    sys_close(h)
+    return True
+
+
+def test_extract_limits() -> None:
+    root: str = workdir()
+    names: list[str] = ["a.bin", "b.bin"]
+    bodies: list[list[int]] = [body(5000, 1), body(5000, 2)]
+    a: list[int] = build_zip(names, bodies, 8, 1700000000)
+    fs.write_bytes(root + "/lim.zip", a)
+    zf: ZipFile = ZipFile(root + "/lim.zip")
+    x: Extractor = Extractor(root + "/lim_out", True)
+    x.max_total = 9999
+    try:
+        x.extract_all(zf)
+        check(False, "total cap")
+    except ValueError:
+        check(True, "total cap")
+    check(not exists(root + "/lim_out/a.bin"), "nothing written before the cap check")
+    y: Extractor = Extractor(root + "/lim_out", True)
+    y.max_entries = 1
+    try:
+        y.extract_all(zf)
+        check(False, "entry cap")
+    except ValueError:
+        check(True, "entry cap")
+    zf.close()
+
+
+# ------------------------------------------------------------------ files ---
+
+def test_files() -> None:
+    root: str = workdir()
+    check(make_dirs(root + "/src/sub"), "make_dirs nested")
+    fs.write_bytes(root + "/src/one.bin", body(250000, 11))
+    fs.write_bytes(root + "/src/sub/two.txt", body(10, 12))
+    w: ZipFileWriter = ZipFileWriter(root + "/made.zip", False, 6)
+    w.add_dir("src", 1700000000, 0)
+    w.add_path("src/one.bin", root + "/src/one.bin", METHOD_DEFLATE, 1700000002, 0)
+    w.add_path("src/sub/two.txt", root + "/src/sub/two.txt", METHOD_STORED, 1700000004, 0)
+    w.add_bytes("note.txt", utf8_encode("hello"), METHOD_DEFLATE, 1700000006, 0)
+    w.close("made")
+    z: ZipFile = ZipFile(root + "/made.zip")
+    check(len(z.entries) == 4 and z.comment == "made", "file writer entries")
+    check(z.read(1, 1000000) == body(250000, 11), "add_path streams a deflated file")
+    check(z.read(2, 100) == body(10, 12), "add_path stored")
+    # streaming reader in pieces
+    r: EntryReader = z.open_entry(1)
+    total: int = 0
+    pieces: int = 0
+    crc: int = 0
+    while not r.done:
+        p: list[int] = r.read()
+        total += len(p)
+        crc = crc32_update(crc, p)
+        pieces += 1
+    check(total == 250000 and crc == crc32_update(0, body(250000, 11)), "entry reader streams the whole body")
+    z.close()
+    # extraction to disk
+    x: Extractor = extract_zip(root + "/made.zip", root + "/made_out")
+    check(x.files == 3 and x.dirs == 1 and x.bytes_written == 250015, "extractor counters")
+    check(fs.read_bytes(root + "/made_out/src/one.bin") == body(250000, 11), "extracted bytes")
+    check(fs.read_bytes(root + "/made_out/note.txt") == utf8_encode("hello"), "extracted note")
+    # opening a missing file
+    try:
+        ZipFile(root + "/missing.zip")
+        check(False, "missing file")
+    except ValueError:
+        check(True, "missing file")
+
+
+def test_big_range() -> None:
+    # the file reader must not need the whole file: an entry in the middle of a 3 MB archive
+    root: str = workdir()
+    w: ZipFileWriter = ZipFileWriter(root + "/big.zip", False, 1)
+    for i in range(30):
+        w.add_bytes("f" + str(i), body(100000, 20 + i), METHOD_STORED, 1700000000, 0)
+    w.close("")
+    z: ZipFile = ZipFile(root + "/big.zip")
+    check(len(z.entries) == 30, "30 entries")
+    check(z.read(17, 200000) == body(100000, 37), "random access to entry 17")
+    check(z.read(29, 200000) == body(100000, 49), "last entry")
+    check(z.read(0, 200000) == body(100000, 20), "first entry")
+    r: EntryReader = z.open_entry(5)
+    pieces: int = 0
+    while not r.done:
+        r.read()
+        pieces += 1
+    check(pieces == 7, "stored entry of 100000 bytes comes in 7 pieces of at most 16 KiB")
+    z.close()
+
+
+def main() -> int:
+    test_time()
+    test_roundtrip_memory()
+    test_streaming()
+    test_utf8_names()
+    test_zip64()
+    test_errors()
+    test_prefix_and_comment()
+    test_safe_names()
+    test_extract_slip()
+    test_extract_limits()
+    test_files()
+    test_big_range()
+    print("tigr-zip: " + str(checks[0]) + " checks passed (" + SYS_NAME + ")")
+    return 0
+
+
+sys.exit(main())

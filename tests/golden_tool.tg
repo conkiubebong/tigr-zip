@@ -1,0 +1,176 @@
+﻿"""Golden helper for tigr-zip, the Tigr side of the comparison with Go and Rust.
+
+    golden_tool write SPEC OUTDIR   writes tigr-std.zip tigr-zip64.zip tigr-many.zip with an .expected listing next to each
+    golden_tool list ARCHIVE OUT    writes the canonical listing of a .zip
+
+Listing line: kind(f d l), name, size, method, permission bits (octal), mtime, CRC-32 of the body,
+tab separated, UTF-8, LF. The Go and Rust helpers write the same format, so equal listings mean
+equal reading.
+"""
+
+import fs
+import sys
+from crc32 import crc32_update
+from zip_text import utf8_encode, utf8_decode
+from zip_file import ZipFile, ZipFileWriter
+
+
+def parse_int(s: str, base: int) -> int:
+    neg: bool = False
+    v: int = 0
+    first: bool = True
+    for ch in s:
+        if first and ch == "-":
+            neg = True
+        else:
+            v = v * base + (ord(ch) - 48)
+        first = False
+    if neg:
+        return -v
+    return v
+
+
+def body_bytes(length: int, seed: int) -> list[int]:
+    out: list[int] = []
+    if seed >= 100:
+        x: int = seed
+        for i in range(length):
+            x = (x * 1103515245 + 12345) & 4294967295
+            out.append((x >> 16) & 255)
+        return out
+    for i in range(length):
+        out.append((seed * 131 + i * 7 + (i >> 8) * 13) & 255)
+    return out
+
+
+def hex8(v: int) -> str:
+    digits: str = "0123456789abcdef"
+    out: list[str] = []
+    for i in range(8):
+        out.append(digits[(v >> (28 - 4 * i)) & 15])
+    return "".join(out)
+
+
+def octal(v: int) -> str:
+    if v == 0:
+        return "0"
+    out: str = ""
+    w: int = v
+    while w > 0:
+        out = chr(48 + (w & 7)) + out
+        w = w >> 3
+    return out
+
+
+def line_of(kind: str, name: str, size: int, method: int, perm: int, mtime: int, crc: int) -> str:
+    return kind + "\t" + name + "\t" + str(size) + "\t" + str(method) + "\t" + octal(perm) + "\t" + str(mtime) + "\t" + hex8(crc) + "\n"
+
+
+def write_text(path: str, text: str) -> None:
+    fs.write_bytes(path, utf8_encode(text))
+
+
+def spec_rows(path: str) -> list[list[str]]:
+    raw: list[int] = fs.read_bytes(path)
+    text: str = utf8_decode(raw, 0, len(raw))
+    rows: list[list[str]] = []
+    for ln in text.split("\n"):
+        if ln == "" or ln.startswith("#"):
+            continue
+        rows.append(ln.split("\t"))
+    return rows
+
+
+def write_std(rows: list[list[str]], path: str, force64: bool) -> None:
+    w: ZipFileWriter = ZipFileWriter(path, force64, -1)
+    expected: list[str] = []
+    for p in rows:
+        if "t" not in p[0]:
+            continue
+        kind: str = p[1]
+        name: str = p[2]
+        perm: int = parse_int(p[3], 8)
+        mtime: int = parse_int(p[4], 10)
+        method: int = parse_int(p[5], 10)
+        stream: int = parse_int(p[6], 10)
+        if kind == "d":
+            w.add_dir(name, mtime, perm)
+            expected.append(line_of("d", name, 0, 0, perm, mtime, 0))
+        elif kind == "l":
+            target: list[int] = utf8_encode(p[7])
+            w.add_bytes(name, target, 0, mtime, perm + 40960)
+            expected.append(line_of("l", name, len(target), 0, perm, mtime, crc32_update(0, target)))
+        else:
+            data: list[int] = body_bytes(parse_int(p[7], 10), parse_int(p[8], 10))
+            if stream == 1:
+                w.begin_file(name, method, mtime, perm, False)
+                at: int = 0
+                while at < len(data):
+                    n: int = len(data) - at
+                    if n > 20011:
+                        n = 20011
+                    w.write(data[at:at + n])
+                    at += n
+                w.end_file()
+            else:
+                w.add_bytes(name, data, method, mtime, perm)
+            expected.append(line_of("f", name, len(data), method, perm, mtime, crc32_update(0, data)))
+    w.close("")
+    write_text(path + ".expected", "".join(expected))
+
+
+def write_many(path: str) -> None:
+    w: ZipFileWriter = ZipFileWriter(path, False, -1)
+    expected: list[str] = []
+    empty: list[int] = []
+    for i in range(70000):
+        s: str = str(i)
+        name: str = "m/" + "0" * (5 - len(s)) + s
+        w.add_bytes(name, empty, 0, 1700000000, 420)
+        expected.append(line_of("f", name, 0, 0, 420, 1700000000, 0))
+    w.close("")
+    write_text(path + ".expected", "".join(expected))
+
+
+def listing_of(path: str) -> str:
+    zf: ZipFile = ZipFile(path)
+    out: list[str] = []
+    for i in range(len(zf.entries)):
+        e = zf.entries[i]
+        kind: str = "f"
+        crc: int = 0
+        if e.is_dir():
+            kind = "d"
+        else:
+            if e.is_symlink():
+                kind = "l"
+            data: list[int] = zf.read(i, 1099511627776)
+            crc = crc32_update(0, data)
+        out.append(line_of(kind, e.name, e.size, e.method, e.mode & 511, e.mtime, crc))
+    zf.close()
+    return "".join(out)
+
+
+def main() -> int:
+    args: list[str] = sys.argv
+    n: int = len(args)
+    if n < 3:
+        print("usage: golden_tool write SPEC OUTDIR | list ARCHIVE OUT")
+        return 2
+    cmd: str = args[n - 3]
+    a: str = args[n - 2]
+    b: str = args[n - 1]
+    if cmd == "list":
+        write_text(b, listing_of(a))
+        return 0
+    if cmd == "write":
+        rows: list[list[str]] = spec_rows(a)
+        write_std(rows, b + "/tigr-std.zip", False)
+        write_std(rows, b + "/tigr-zip64.zip", True)
+        write_many(b + "/tigr-many.zip")
+        return 0
+    print("unknown command " + cmd)
+    return 2
+
+
+sys.exit(main())

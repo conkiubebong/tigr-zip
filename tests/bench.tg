@@ -1,0 +1,73 @@
+"""Throughput of tigr-zip on the real compiler: write and read, stored and DEFLATE, in memory and on disk.
+
+    bench     (builds 8 MB of data; prints MB/s of uncompressed data)
+"""
+
+import time
+from zip_writer import ZipWriter
+from zip_file import open_bytes, ZipFile, ZipFileWriter, extract_zip
+
+
+def mbps(bytes_done: int, t0: float, t1: float) -> str:
+    secs: float = t1 - t0
+    if secs <= 0.0:
+        return "inf"
+    return str(int(bytes_done / secs / 10000.0) / 100.0)
+
+
+def main() -> None:
+    text: list[int] = []
+    for i in range(1048576):
+        text.append(97 + ((i * 7 + (i >> 5) * 13) % 23))
+    rnd: list[int] = []
+    x: int = 5
+    for i in range(1048576):
+        x = (x * 1103515245 + 12345) & 4294967295
+        rnd.append((x >> 16) & 255)
+    total: int = 8 * 1048576
+
+    t0: float = time.monotonic()
+    w: ZipWriter = ZipWriter(False, 6)
+    a: list[int] = []
+    for f in range(8):
+        a.extend(w.add("s" + str(f), rnd, 0, 1700000000, 0))
+    a.extend(w.finish(""))
+    t1: float = time.monotonic()
+    z: ZipFile = open_bytes(a)
+    n: int = 0
+    for f in range(8):
+        n += len(z.read(f, 2000000))
+    t2: float = time.monotonic()
+    print("memory stored   write " + mbps(total, t0, t1) + " MB/s   read " + mbps(total, t1, t2) + " MB/s")
+
+    t3: float = time.monotonic()
+    w2: ZipWriter = ZipWriter(False, 6)
+    b: list[int] = []
+    for f in range(8):
+        b.extend(w2.add("d" + str(f), text, 8, 1700000000, 0))
+    b.extend(w2.finish(""))
+    t4: float = time.monotonic()
+    z2: ZipFile = open_bytes(b)
+    for f in range(8):
+        n += len(z2.read(f, 2000000))
+    t5: float = time.monotonic()
+    print("memory deflate  write " + mbps(total, t3, t4) + " MB/s   read " + mbps(total, t4, t5) + " MB/s   (compressed to " + str(len(b)) + " bytes)")
+
+    t6: float = time.monotonic()
+    fw: ZipFileWriter = ZipFileWriter("bench.zip", False, 6)
+    for f in range(8):
+        fw.add_bytes("f" + str(f), rnd, 0, 1700000000, 0)
+    fw.close("")
+    t7: float = time.monotonic()
+    zf: ZipFile = ZipFile("bench.zip")
+    for f in range(8):
+        n += len(zf.read(f, 2000000))
+    zf.close()
+    t8: float = time.monotonic()
+    extract_zip("bench.zip", "bench_out")
+    t9: float = time.monotonic()
+    print("file stored     write " + mbps(total, t6, t7) + " MB/s   read " + mbps(total, t7, t8) + " MB/s   extract " + mbps(total, t8, t9) + " MB/s")
+    print("checked " + str(n))
+
+
+main()

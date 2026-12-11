@@ -1,0 +1,17 @@
+# writers(g r t)	kind(f d l)	name	perm(octal)	mtime	method(0 stored, 8 deflate)	stream(Tigr only: 1 = data descriptor)	length	seed  (l rows: link target instead of length and seed)
+grt	f	hello.txt	644	1700000000	8	0	11	1
+grt	f	stored.txt	644	1700000002	0	0	300	2
+grt	d	dir/	755	1700000004	0	0	0	0
+grt	f	dir/sub/pattern.bin	600	1700000006	8	1	100000	3
+grt	f	dir/stored_stream.bin	640	1700000008	0	1	70000	4
+grt	f	empty.txt	644	1700000010	0	0	0	0
+grt	f	empty_deflate.txt	644	1700000012	8	0	0	0
+grt	f	random.bin	644	1700000014	8	0	30000	123
+grt	f	random_stored.bin	600	1700000016	0	1	30000	456
+grt	f	block65536.bin	644	1700000018	8	0	65536	5
+grt	f	block65537.bin	644	1700000020	8	1	65537	6
+grt	f	üï-名前.txt	644	1700000022	8	0	25	7
+grt	f	dir/üï-名前.txt	644	1700000024	0	1	25	8
+grt	l	link	777	1700000026	0	0	hello.txt
+grt	f	name with spaces.txt	644	1700000028	8	0	77	9
+grt	f	big.txt	644	1700000030	8	1	1000000	10

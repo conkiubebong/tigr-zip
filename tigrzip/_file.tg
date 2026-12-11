@@ -1,0 +1,644 @@
+"""Files on disk: a ZIP reader that never loads the archive, streaming extraction, a file writer.
+
+`ZipFile` reads the end record and the central directory, then one entry at a time with ranged
+reads (`zip_sys`). The same class also opens an archive that is already in memory
+(`open_bytes`). Entries are decompressed in pieces by `EntryReader`, with the CRC-32 and both
+sizes checked at the end and the output capped by the size the directory declares, so a
+decompression bomb cannot grow past it. `Extractor` writes entries below a folder and refuses
+names that would leave it (zip-slip).
+
+Needs the `zip_sys` module: Windows by default; a Linux program supplies a one-line `zip_sys.tg`
+with `from zip_sys_linux import *` next to its sources.
+
+Supported: single-disk archives, stored and DEFLATE entries, ZIP64 (end record, locator, entry
+extra field), UTF-8 names (flag bit 11, otherwise valid UTF-8 or Latin-1), data descriptors,
+archives with data in front (self-extractors), Unix modes and Unix timestamps. Refused with
+ValueError: encryption, other compression methods, multi-disk archives.
+
+Written from the PKWARE APPNOTE; Go archive/zip (base offset, ZIP64 rules) and the Rust zip crate
+(`enclosed_name` rule) were the references, see README (Origin).
+"""
+
+from crc32 import crc32_update
+from deflate import Inflater, inflater
+from zip_safe import enclosed_name
+from zip_text import utf8_decode, utf8_encode, is_valid_utf8, latin1_decode
+from zip_writer import ZipWriter, METHOD_STORED, METHOD_DEFLATE
+from zip_sys import (
+    SYS_NAME, sys_open_read, sys_create, sys_size, sys_read_at, sys_write, sys_close, sys_mkdir,
+    sys_is_dir,
+)
+
+_U16: int = 65535
+_U32: int = 4294967295
+_PIECE: int = 16384
+_MAX_DIRECTORY: int = 67108864
+
+
+def _u16(d: list[int], i: int) -> int:
+    return d[i] + d[i + 1] * 256
+
+
+def _u32(d: list[int], i: int) -> int:
+    return d[i] + d[i + 1] * 256 + d[i + 2] * 65536 + d[i + 3] * 16777216
+
+
+def _u64(d: list[int], i: int) -> int:
+    lo: int = _u32(d, i)
+    hi: int = _u32(d, i + 4)
+    if hi >= 2147483648:
+        raise ValueError("zip: 64-bit field out of range")
+    return lo + hi * 4294967296
+
+
+def unix_from_dos(dos_time: int, dos_date: int) -> int:
+    """Unix time (UTC) of an MS-DOS date and time; 0 when the date is not a real one."""
+    year: int = 1980 + ((dos_date >> 9) & 127)
+    month: int = (dos_date >> 5) & 15
+    day: int = dos_date & 31
+    if month < 1 or month > 12 or day < 1:
+        return 0
+    hour: int = (dos_time >> 11) & 31
+    minute: int = (dos_time >> 5) & 63
+    second: int = (dos_time & 31) * 2
+    y: int = year
+    if month <= 2:
+        y -= 1
+    era: int = y // 400
+    yoe: int = y - era * 400
+    mp: int = month - 3
+    if month <= 2:
+        mp = month + 9
+    doy: int = (153 * mp + 2) // 5 + day - 1
+    doe: int = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    days: int = era * 146097 + doe - 719468
+    return days * 86400 + hour * 3600 + minute * 60 + second
+
+
+class ZipFileEntry:
+    """One central directory record.
+
+    `mode` is the Unix mode (type and permission bits) when the archive was made on Unix and 0
+    otherwise. `mtime` is Unix time in UTC (the extended timestamp when present, else the DOS time).
+    `local_offset` is relative to the start of the archive proper, `data_offset` is where the
+    stored or compressed bytes start in the file (filled when the entry is opened).
+    """
+
+    name: str
+    method: int
+    flags: int
+    crc: int
+    comp_size: int
+    size: int
+    local_offset: int
+    mtime: int
+    mode: int
+    dos_attrs: int
+    comment: str
+
+    def __init__(self) -> None:
+        self.name = ""
+        self.method = 0
+        self.flags = 0
+        self.crc = 0
+        self.comp_size = 0
+        self.size = 0
+        self.local_offset = 0
+        self.mtime = 0
+        self.mode = 0
+        self.dos_attrs = 0
+        self.comment = ""
+
+    def is_dir(self) -> bool:
+        """A directory entry: a name ending in a slash, or a Unix directory mode."""
+        if self.name.endswith("/") or self.name.endswith("\\"):
+            return True
+        return (self.mode & 61440) == 16384
+
+    def is_symlink(self) -> bool:
+        """A Unix symbolic link (the body is the link target)."""
+        return (self.mode & 61440) == 40960
+
+    def is_regular(self) -> bool:
+        """Neither a directory nor a link nor any other Unix special file."""
+        if self.is_dir():
+            return False
+        kind: int = self.mode & 61440
+        return kind == 0 or kind == 32768
+
+    def permissions(self) -> int:
+        """The Unix permission bits (0o777 mask), or 0o644 / 0o755 when the archive carries none."""
+        p: int = self.mode & 511
+        if self.mode == 0:
+            if self.is_dir():
+                return 493
+            return 420
+        return p
+
+
+def _decode_name(d: list[int], start: int, end: int, flags: int) -> str:
+    if (flags & 2048) != 0 or is_valid_utf8(d, start, end):
+        return utf8_decode(d, start, end)
+    return latin1_decode(d, start, end)
+
+
+class ZipFile:
+    """An archive on disk (or in memory) with its central directory read.
+
+    `entries` follow the directory order. `comment` is the archive comment. `zip64` tells whether
+    the archive carries a ZIP64 end record. Reading an entry costs ranged reads of that entry only.
+    """
+
+    path: str
+    handle: int
+    size: int
+    data: list[int]
+    in_memory: bool
+    base: int
+    entries: list[ZipFileEntry]
+    comment: str
+    zip64: bool
+    cd_offset: int
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.handle = -1
+        self.size = 0
+        self.data = []
+        self.in_memory = False
+        self.base = 0
+        self.entries = []
+        self.comment = ""
+        self.zip64 = False
+        self.cd_offset = 0
+        if path != "":
+            self.handle = sys_open_read(path)
+            if self.handle == -1:
+                raise ValueError("zip: cannot open " + path)
+            self.size = sys_size(self.handle)
+            if self.size < 0:
+                sys_close(self.handle)
+                self.handle = -1
+                raise ValueError("zip: cannot read the size of " + path)
+            self._load()
+
+    def _read(self, offset: int, count: int) -> list[int]:
+        if offset < 0 or count < 0 or offset > self.size:
+            raise ValueError("zip: read outside the archive")
+        n: int = count
+        if n > self.size - offset:
+            n = self.size - offset
+        if self.in_memory:
+            return self.data[offset:offset + n]
+        return sys_read_at(self.handle, offset, n)
+
+    def _load(self) -> None:
+        if self.size < 22:
+            raise ValueError("zip: not a ZIP archive (too small)")
+        tail_len: int = 22 + _U16 + 20
+        if tail_len > self.size:
+            tail_len = self.size
+        tail_start: int = self.size - tail_len
+        tail: list[int] = self._read(tail_start, tail_len)
+        if len(tail) != tail_len:
+            raise ValueError("zip: read error in " + self.path)
+        eocd: int = -1
+        i: int = len(tail) - 22
+        while i >= 0:
+            if tail[i] == 80 and tail[i + 1] == 75 and tail[i + 2] == 5 and tail[i + 3] == 6:
+                if i + 22 + _u16(tail, i + 20) <= len(tail):
+                    eocd = i
+                    break
+            i -= 1
+        if eocd < 0:
+            raise ValueError("zip: no end of central directory record")
+        eocd_abs: int = tail_start + eocd
+        if _u16(tail, eocd + 4) != 0 or _u16(tail, eocd + 6) != 0:
+            raise ValueError("zip: multi-disk archives are not supported")
+        count: int = _u16(tail, eocd + 10)
+        if count != _u16(tail, eocd + 8):
+            raise ValueError("zip: multi-disk archives are not supported")
+        cd_size: int = _u32(tail, eocd + 12)
+        cd_off: int = _u32(tail, eocd + 16)
+        clen: int = _u16(tail, eocd + 20)
+        self.comment = _decode_name(tail, eocd + 22, eocd + 22 + clen, 0)
+        end_of_dir: int = eocd_abs
+        if count == _U16 or cd_size == _U32 or cd_off == _U32 or eocd >= 20:
+            # look for a ZIP64 locator right before the end record
+            if eocd >= 20 and tail[eocd - 20] == 80 and tail[eocd - 19] == 75 and tail[eocd - 18] == 6 and tail[eocd - 17] == 7:
+                if _u32(tail, eocd - 16) != 0 or _u32(tail, eocd - 8) > 1:
+                    raise ValueError("zip: multi-disk archives are not supported")
+                rec_off: int = _u64(tail, eocd - 12)
+                if rec_off < 0 or rec_off + 56 > self.size:
+                    raise ValueError("zip: bad ZIP64 end record offset")
+                rec: list[int] = self._read(rec_off, 56)
+                if len(rec) != 56 or rec[0] != 80 or rec[1] != 75 or rec[2] != 6 or rec[3] != 6:
+                    raise ValueError("zip: bad ZIP64 end record")
+                if _u32(rec, 16) != 0 or _u32(rec, 20) != 0:
+                    raise ValueError("zip: multi-disk archives are not supported")
+                if _u64(rec, 24) != _u64(rec, 32):
+                    raise ValueError("zip: multi-disk archives are not supported")
+                count = _u64(rec, 32)
+                cd_size = _u64(rec, 40)
+                cd_off = _u64(rec, 48)
+                end_of_dir = rec_off
+                self.zip64 = True
+            elif count == _U16 and cd_size == _U32 and cd_off == _U32:
+                raise ValueError("zip: ZIP64 locator is missing")
+        if cd_size > end_of_dir or cd_off > end_of_dir - cd_size:
+            raise ValueError("zip: central directory is outside the archive")
+        self.base = end_of_dir - cd_size - cd_off
+        self.cd_offset = self.base + cd_off
+        if cd_size > _MAX_DIRECTORY:
+            raise ValueError("zip: central directory is too large")
+        if count * 46 > cd_size:
+            raise ValueError("zip: more entries than the directory can hold")
+        cd: list[int] = self._read(self.cd_offset, cd_size)
+        if len(cd) != cd_size:
+            raise ValueError("zip: read error in " + self.path)
+        at: int = 0
+        for n in range(count):
+            if at + 46 > cd_size or cd[at] != 80 or cd[at + 1] != 75 or cd[at + 2] != 1 or cd[at + 3] != 2:
+                raise ValueError("zip: bad central directory record")
+            e: ZipFileEntry = ZipFileEntry()
+            made: int = _u16(cd, at + 4)
+            e.flags = _u16(cd, at + 8)
+            e.method = _u16(cd, at + 10)
+            dos_time: int = _u16(cd, at + 12)
+            dos_date: int = _u16(cd, at + 14)
+            e.crc = _u32(cd, at + 16)
+            e.comp_size = _u32(cd, at + 20)
+            e.size = _u32(cd, at + 24)
+            name_len: int = _u16(cd, at + 28)
+            extra_len: int = _u16(cd, at + 30)
+            comment_len: int = _u16(cd, at + 32)
+            attrs: int = _u32(cd, at + 38)
+            e.local_offset = _u32(cd, at + 42)
+            total: int = 46 + name_len + extra_len + comment_len
+            if at + total > cd_size:
+                raise ValueError("zip: bad central directory record")
+            e.name = _decode_name(cd, at + 46, at + 46 + name_len, e.flags)
+            e.comment = _decode_name(cd, at + 46 + name_len + extra_len, at + total, e.flags)
+            e.dos_attrs = attrs & 255
+            if (made >> 8) == 3:
+                e.mode = (attrs >> 16) & 65535
+            e.mtime = unix_from_dos(dos_time, dos_date)
+            # extra fields
+            x: int = at + 46 + name_len
+            x_end: int = x + extra_len
+            while x + 4 <= x_end:
+                tag: int = _u16(cd, x)
+                dlen: int = _u16(cd, x + 2)
+                body: int = x + 4
+                if body + dlen > x_end:
+                    break
+                if tag == 1:
+                    p: int = body
+                    if e.size == _U32:
+                        if p + 8 > body + dlen:
+                            raise ValueError("zip: bad ZIP64 extra field in " + e.name)
+                        e.size = _u64(cd, p)
+                        p += 8
+                    if e.comp_size == _U32:
+                        if p + 8 > body + dlen:
+                            raise ValueError("zip: bad ZIP64 extra field in " + e.name)
+                        e.comp_size = _u64(cd, p)
+                        p += 8
+                    if e.local_offset == _U32:
+                        if p + 8 > body + dlen:
+                            raise ValueError("zip: bad ZIP64 extra field in " + e.name)
+                        e.local_offset = _u64(cd, p)
+                        p += 8
+                elif tag == 21589 and dlen >= 5 and (cd[body] & 1) != 0:
+                    e.mtime = _u32(cd, body + 1)
+                x = body + dlen
+            self.entries.append(e)
+            at += total
+
+    def find(self, name: str) -> int:
+        """Index of the first entry with this exact name, or -1."""
+        for i in range(len(self.entries)):
+            if self.entries[i].name == name:
+                return i
+        return -1
+
+    def _data_start(self, e: ZipFileEntry) -> int:
+        """Absolute offset of the entry's bytes, after checking the local header."""
+        if (e.flags & 1) != 0:
+            raise ValueError("zip: " + e.name + " is encrypted")
+        if e.method != METHOD_STORED and e.method != METHOD_DEFLATE:
+            raise ValueError("zip: " + e.name + " uses unsupported method " + str(e.method))
+        at: int = self.base + e.local_offset
+        if at < 0 or at + 30 > self.cd_offset:
+            raise ValueError("zip: " + e.name + " has a bad local header offset")
+        head: list[int] = self._read(at, 30)
+        if len(head) != 30 or head[0] != 80 or head[1] != 75 or head[2] != 3 or head[3] != 4:
+            raise ValueError("zip: " + e.name + " has a bad local header")
+        if _u16(head, 8) != e.method:
+            raise ValueError("zip: " + e.name + " local method differs from the directory")
+        start: int = at + 30 + _u16(head, 26) + _u16(head, 28)
+        if start > self.cd_offset or e.comp_size > self.cd_offset - start:
+            raise ValueError("zip: " + e.name + " data lies outside the archive")
+        if e.method == METHOD_STORED and e.comp_size != e.size:
+            raise ValueError("zip: " + e.name + " is stored with two different sizes")
+        return start
+
+    def open_entry(self, index: int) -> EntryReader:
+        """A streaming reader for entry `index`."""
+        return EntryReader(self, index)
+
+    def read(self, index: int, max_size: int) -> list[int]:
+        """The whole decompressed body of entry `index`; ValueError when it is larger than `max_size` or damaged."""
+        e: ZipFileEntry = self.entries[index]
+        if e.size > max_size:
+            raise ValueError("zip: " + e.name + " is too large")
+        r: EntryReader = EntryReader(self, index)
+        out: list[int] = []
+        while True:
+            piece: list[int] = r.read()
+            out.extend(piece)
+            if r.done:
+                break
+        return out
+
+    def close(self) -> None:
+        """Close the file (safe to call twice)."""
+        if self.handle != -1:
+            sys_close(self.handle)
+            self.handle = -1
+
+
+def open_bytes(data: list[int]) -> ZipFile:
+    """Open an archive that is already in memory (every byte 0..255)."""
+    z: ZipFile = ZipFile("")
+    z.data = data
+    z.in_memory = True
+    z.size = len(data)
+    z._load()
+    return z
+
+
+class EntryReader:
+    """Decompresses one entry in pieces: call `read()` until `done` becomes true.
+
+    Each call returns the next chunk (it may be empty while `done` is false). The CRC-32, the
+    uncompressed size and the compressed size are verified when the data ends, and ValueError is
+    raised on any mismatch. Output never exceeds the size the directory declares.
+    """
+
+    zf: ZipFile
+    entry: ZipFileEntry
+    pos: int
+    left: int
+    inf: Inflater
+    crc: int
+    produced: int
+    done: bool
+
+    def __init__(self, zf: ZipFile, index: int) -> None:
+        self.zf = zf
+        self.entry = zf.entries[index]
+        self.pos = zf._data_start(self.entry)
+        self.left = self.entry.comp_size
+        self.inf = inflater(self.entry.size)
+        self.crc = 0
+        self.produced = 0
+        self.done = False
+
+    def read(self) -> list[int]:
+        """The next piece of the body; check `done` after each call."""
+        if self.done:
+            return []
+        e: ZipFileEntry = self.entry
+        out: list[int] = []
+        take: int = self.left
+        if take > _PIECE:
+            take = _PIECE
+        raw: list[int] = []
+        if take > 0:
+            raw = self.zf._read(self.pos, take)
+            if len(raw) != take:
+                raise ValueError("zip: " + e.name + " is cut short")
+            self.pos += take
+            self.left -= take
+        if e.method == METHOD_STORED:
+            out = raw
+        else:
+            if take > 0:
+                out = self.inf.feed(raw)
+            if self.left == 0:
+                if not self.inf.finished():
+                    raise ValueError("zip: " + e.name + " ends inside the DEFLATE stream")
+                if len(self.inf.unused()) != 0:
+                    raise ValueError("zip: " + e.name + " has bytes after the DEFLATE stream")
+        self.produced += len(out)
+        if self.produced > e.size:
+            raise ValueError("zip: " + e.name + " is larger than declared")
+        self.crc = crc32_update(self.crc, out)
+        if self.left == 0:
+            if self.produced != e.size:
+                raise ValueError("zip: " + e.name + " has the wrong size")
+            if self.crc != e.crc:
+                raise ValueError("zip: " + e.name + " has a bad checksum")
+            self.done = True
+        return out
+
+
+def make_dirs(path: str) -> bool:
+    """Create `path` and any missing parents; True when it exists afterwards."""
+    if path == "" or sys_is_dir(path):
+        return True
+    cut: int = len(path) - 1
+    while cut > 0 and path[cut] != "/" and path[cut] != "\\":
+        cut -= 1
+    if cut > 0:
+        parent: str = path[0:cut]
+        if not parent.endswith(":"):
+            if not make_dirs(parent):
+                return False
+    if sys_mkdir(path):
+        return True
+    return sys_is_dir(path)
+
+
+def _windows_unsafe(rel: str) -> bool:
+    if SYS_NAME != "windows":
+        return False
+    return ":" in rel
+
+
+class Extractor:
+    """Writes the entries of a ZipFile below `dest`, never outside it.
+
+    Regular files and directories are created. Symbolic links and other Unix special files are
+    not created (a link could redirect later writes outside `dest`); they are listed in
+    `skipped`. An entry whose name is absolute, has a drive letter, contains NUL or climbs out
+    with `..` raises ValueError when `strict` is true and is listed in `skipped` otherwise.
+    Existing files are overwritten; `dest` is created when missing. `max_total` caps the sum of the
+    uncompressed sizes (checked before anything is written) and `max_entries` the entry count.
+    """
+
+    dest: str
+    strict: bool
+    max_total: int
+    max_entries: int
+    files: int
+    dirs: int
+    bytes_written: int
+    skipped: list[str]
+
+    def __init__(self, dest: str, strict: bool) -> None:
+        self.dest = dest
+        self.strict = strict
+        self.max_total = 1099511627776
+        self.max_entries = 10000000
+        self.files = 0
+        self.dirs = 0
+        self.bytes_written = 0
+        self.skipped = []
+
+    def _target(self, name: str) -> str:
+        rel: str = enclosed_name(name)
+        if rel == "" or _windows_unsafe(rel):
+            if self.strict:
+                raise ValueError("zip: unsafe path in archive: " + name)
+            self.skipped.append(name + ": unsafe path")
+            return ""
+        if rel == ".":
+            return self.dest
+        if self.dest.endswith("/") or self.dest.endswith("\\"):
+            return self.dest + rel
+        return self.dest + "/" + rel
+
+    def extract_all(self, zf: ZipFile) -> None:
+        """Extract every entry."""
+        if len(zf.entries) > self.max_entries:
+            raise ValueError("zip: too many entries")
+        total: int = 0
+        for e in zf.entries:
+            total += e.size
+        if total > self.max_total:
+            raise ValueError("zip: the archive expands beyond the allowed total")
+        if not make_dirs(self.dest):
+            raise ValueError("zip: cannot create " + self.dest)
+        for i in range(len(zf.entries)):
+            self.extract_one(zf, i)
+
+    def extract_one(self, zf: ZipFile, index: int) -> None:
+        """Extract entry `index`."""
+        e: ZipFileEntry = zf.entries[index]
+        t: str = self._target(e.name)
+        if t == "":
+            return
+        if e.is_dir():
+            if not make_dirs(t):
+                raise ValueError("zip: cannot create directory " + t)
+            self.dirs += 1
+            return
+        if not e.is_regular():
+            self.skipped.append(e.name + ": not a regular file")
+            return
+        cut: int = len(t) - 1
+        while cut > 0 and t[cut] != "/" and t[cut] != "\\":
+            cut -= 1
+        if cut > 0:
+            if not make_dirs(t[0:cut]):
+                raise ValueError("zip: cannot create the folder of " + t)
+        r: EntryReader = zf.open_entry(index)
+        h: int = sys_create(t)
+        if h == -1:
+            raise ValueError("zip: cannot create " + t)
+        while not r.done:
+            piece: list[int] = r.read()
+            if len(piece) > 0:
+                if not sys_write(h, piece):
+                    sys_close(h)
+                    raise ValueError("zip: write error on " + t)
+                self.bytes_written += len(piece)
+        sys_close(h)
+        self.files += 1
+
+
+def extract_zip(path: str, dest: str) -> Extractor:
+    """Extract the archive at `path` below `dest` with strict zip-slip checks; returns the Extractor with its counters."""
+    zf: ZipFile = ZipFile(path)
+    x: Extractor = Extractor(dest, True)
+    x.extract_all(zf)
+    zf.close()
+    return x
+
+
+class ZipFileWriter:
+    """A ZipWriter that appends to a file on disk, 64 KiB at a time.
+
+    `add_bytes` writes a whole entry from memory, `add_path` streams a file from disk through the
+    compressor without holding it, `add_dir` makes a directory entry. `close` writes the central
+    directory and closes the file.
+    """
+
+    path: str
+    handle: int
+    zw: ZipWriter
+    closed: bool
+
+    def __init__(self, path: str, force_zip64: bool, level: int) -> None:
+        self.path = path
+        self.zw = ZipWriter(force_zip64, level)
+        self.closed = False
+        self.handle = sys_create(path)
+        if self.handle == -1:
+            raise ValueError("zip: cannot create " + path)
+
+    def _put(self, data: list[int]) -> None:
+        if len(data) > 0:
+            if not sys_write(self.handle, data):
+                raise ValueError("zip: write error on " + self.path)
+
+    def add_bytes(self, name: str, data: list[int], method: int, mtime: int, mode: int) -> None:
+        """One file entry from memory."""
+        self._put(self.zw.add(name, data, method, mtime, mode))
+
+    def add_dir(self, name: str, mtime: int, mode: int) -> None:
+        """A directory entry."""
+        self._put(self.zw.add_dir(name, mtime, mode))
+
+    def add_path(self, name: str, source: str, method: int, mtime: int, mode: int) -> None:
+        """A file entry streamed from the file `source` (data descriptor, never loaded whole)."""
+        h: int = sys_open_read(source)
+        if h == -1:
+            raise ValueError("zip: cannot open " + source)
+        total: int = sys_size(h)
+        big: bool = total >= 4294967295
+        self._put(self.zw.begin_file(name, method, mtime, mode, big))
+        pos: int = 0
+        while pos < total:
+            n: int = total - pos
+            if n > 65536:
+                n = 65536
+            piece: list[int] = sys_read_at(h, pos, n)
+            if len(piece) != n:
+                sys_close(h)
+                raise ValueError("zip: read error on " + source)
+            self._put(self.zw.write(piece))
+            pos += n
+        sys_close(h)
+        self._put(self.zw.end_file())
+
+    def begin_file(self, name: str, method: int, mtime: int, mode: int, large: bool) -> None:
+        """Start a streaming entry (data descriptor); feed it with `write` and end it with `end_file`."""
+        self._put(self.zw.begin_file(name, method, mtime, mode, large))
+
+    def write(self, data: list[int]) -> None:
+        """Bytes of the open streaming entry."""
+        self._put(self.zw.write(data))
+
+    def end_file(self) -> None:
+        """Finish the open streaming entry."""
+        self._put(self.zw.end_file())
+
+    def close(self, comment: str) -> None:
+        """Write the central directory and close the file."""
+        if not self.closed:
+            self._put(self.zw.finish(comment))
+            sys_close(self.handle)
+            self.closed = True

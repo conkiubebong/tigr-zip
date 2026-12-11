@@ -1,0 +1,5 @@
+"""Implementation package of tigr-zip's file layer (see the root module zip_file).
+
+It lives in a package because DaoMai looks for `zip_sys` next to the importing file first: a Linux
+program can then replace the system layer through its own `zip_sys.tg` (README, Platforms).
+"""

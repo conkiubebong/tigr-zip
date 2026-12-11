@@ -1,0 +1,406 @@
+"""ZIP writer: a sans-IO state machine that turns entries into archive bytes.
+
+Nothing here touches a file or a socket. `ZipWriter` returns the bytes to append to the archive
+after every call, so the caller decides where they go (a list, a file, a socket). Streaming
+entries (`begin_file`, `write`, `end_file`) put their CRC and sizes in a data descriptor after
+the data; `add` writes an entry whose bytes are all at hand with the sizes in the local header.
+
+Methods: stored (0) and DEFLATE (8, through tigr-deflate). Names are written as UTF-8 and flagged
+with the language-encoding bit when they are not ASCII. ZIP64 is used where the format requires
+it (an entry or archive beyond 4 GiB, 65535 or more entries) and everywhere with `force_zip64`.
+A streaming entry cannot grow into ZIP64 after its header is out, so declare `large=True` when
+it may reach 4 GiB; a normal entry that crosses the limit raises ValueError.
+
+Written from the PKWARE APPNOTE 6.3.10 and cross-checked against Go archive/zip and the Rust zip
+crate (see README, Origin).
+"""
+
+from crc32 import crc32_update
+from deflate_encoder import Deflater, deflater
+from zip_text import utf8_encode, is_ascii
+
+METHOD_STORED: int = 0
+METHOD_DEFLATE: int = 8
+
+_U32: int = 4294967295
+_U16: int = 65535
+_SIZE_LIMIT: int = 4294967295
+_UNIX_FILE: int = 32768
+_UNIX_DIR: int = 16384
+_UNIX_TYPE: int = 61440
+
+
+def _put(out: list[int], value: int, count: int) -> None:
+    for i in range(count):
+        out.append((value >> (8 * i)) & 255)
+
+
+def dos_datetime(unix: int) -> list[int]:
+    """[time, date] in MS-DOS form for a Unix time in UTC (2 second resolution).
+
+    Times before 1980 become 1980-01-01 00:00:00 and times after 2107 become 2107-12-31 23:59:58.
+    """
+    if unix < 315532800:
+        return [0, 33]
+    days: int = unix // 86400
+    rest: int = unix % 86400
+    z: int = days + 719468
+    era: int = z // 146097
+    doe: int = z - era * 146097
+    yoe: int = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    year: int = yoe + era * 400
+    doy: int = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    mp: int = (5 * doy + 2) // 153
+    day: int = doy - (153 * mp + 2) // 5 + 1
+    month: int = mp + 3
+    if mp >= 10:
+        month = mp - 9
+    if month <= 2:
+        year += 1
+    if year > 2107:
+        return [48064, 65439]
+    hour: int = rest // 3600
+    minute: int = (rest % 3600) // 60
+    second: int = rest % 60
+    return [(hour << 11) | (minute << 5) | (second // 2), ((year - 1980) << 9) | (month << 5) | day]
+
+
+class ZipWriter:
+    """Builds a ZIP archive piece by piece.
+
+    Every method returns the bytes that follow in the archive. `offset` is the number of bytes
+    returned so far. Calls must go in order: any number of (`add` | `add_dir` | `begin_file`,
+    `write`..., `end_file`), then `finish` once.
+    """
+
+    force_zip64: bool
+    level: int
+    offset: int
+    count: int
+    central: list[int]
+    done: bool
+    # the open streaming entry
+    open_entry: bool
+    e_name: list[int]
+    e_method: int
+    e_flags: int
+    e_time: int
+    e_date: int
+    e_mtime: int
+    e_mode: int
+    e_large: bool
+    e_crc: int
+    e_usize: int
+    e_csize: int
+    e_offset: int
+    e_defl: Deflater
+
+    def __init__(self, force_zip64: bool, level: int) -> None:
+        self.force_zip64 = force_zip64
+        self.level = level
+        self.offset = 0
+        self.count = 0
+        self.central = []
+        self.done = False
+        self.open_entry = False
+        self.e_name = []
+        self.e_method = 0
+        self.e_flags = 0
+        self.e_time = 0
+        self.e_date = 0
+        self.e_mtime = 0
+        self.e_mode = 0
+        self.e_large = False
+        self.e_crc = 0
+        self.e_usize = 0
+        self.e_csize = 0
+        self.e_offset = 0
+        self.e_defl = deflater(level)
+
+    # ------------------------------------------------------------ helpers ---
+
+    def _check_name(self, name: str) -> list[int]:
+        if self.done:
+            raise ValueError("zip: the archive is finished")
+        if self.open_entry:
+            raise ValueError("zip: an entry is still open")
+        if name == "" or "\0" in name:
+            raise ValueError("zip: bad entry name")
+        raw: list[int] = utf8_encode(name)
+        if len(raw) > _U16:
+            raise ValueError("zip: entry name is too long")
+        return raw
+
+    def _local(self, large: bool, descriptor: bool, crc: int, csize: int, usize: int) -> list[int]:
+        """The local file header of the entry held in the e_* fields."""
+        extra: list[int] = []
+        if self.e_mtime > 0 and self.e_mtime <= _U32:
+            _put(extra, 21589, 2)
+            _put(extra, 5, 2)
+            extra.append(1)
+            _put(extra, self.e_mtime, 4)
+        if large:
+            _put(extra, 1, 2)
+            _put(extra, 16, 2)
+            if descriptor:
+                _put(extra, 0, 8)
+                _put(extra, 0, 8)
+            else:
+                _put(extra, usize, 8)
+                _put(extra, csize, 8)
+        h: list[int] = [80, 75, 3, 4]
+        if large:
+            _put(h, 45, 2)
+        else:
+            _put(h, 20, 2)
+        _put(h, self.e_flags, 2)
+        _put(h, self.e_method, 2)
+        _put(h, self.e_time, 2)
+        _put(h, self.e_date, 2)
+        _put(h, crc, 4)
+        if large:
+            _put(h, _U32, 4)
+            _put(h, _U32, 4)
+        else:
+            _put(h, csize, 4)
+            _put(h, usize, 4)
+        _put(h, len(self.e_name), 2)
+        _put(h, len(extra), 2)
+        h.extend(self.e_name)
+        h.extend(extra)
+        return h
+
+    def _record(self) -> None:
+        """Append the central directory record of the finished entry."""
+        need64_offset: bool = self.e_offset >= _U32
+        extra: list[int] = []
+        if self.e_mtime > 0 and self.e_mtime <= _U32:
+            _put(extra, 21589, 2)
+            _put(extra, 5, 2)
+            extra.append(1)
+            _put(extra, self.e_mtime, 4)
+        fields: int = 0
+        if self.e_large:
+            fields += 2
+        if need64_offset:
+            fields += 1
+        if fields > 0:
+            _put(extra, 1, 2)
+            _put(extra, 8 * fields, 2)
+            if self.e_large:
+                _put(extra, self.e_usize, 8)
+                _put(extra, self.e_csize, 8)
+            if need64_offset:
+                _put(extra, self.e_offset, 8)
+        c: list[int] = [80, 75, 1, 2]
+        zip64: bool = self.e_large or need64_offset
+        _put(c, 3 * 256 + 20, 2)
+        if zip64:
+            _put(c, 45, 2)
+        else:
+            _put(c, 20, 2)
+        _put(c, self.e_flags, 2)
+        _put(c, self.e_method, 2)
+        _put(c, self.e_time, 2)
+        _put(c, self.e_date, 2)
+        _put(c, self.e_crc, 4)
+        if self.e_large:
+            _put(c, _U32, 4)
+            _put(c, _U32, 4)
+        else:
+            _put(c, self.e_csize, 4)
+            _put(c, self.e_usize, 4)
+        _put(c, len(self.e_name), 2)
+        _put(c, len(extra), 2)
+        _put(c, 0, 2)
+        _put(c, 0, 2)
+        _put(c, 0, 2)
+        attrs: int = (self.e_mode << 16)
+        if (self.e_mode & _UNIX_TYPE) == _UNIX_DIR:
+            attrs = attrs | 16
+        _put(c, attrs, 4)
+        if need64_offset:
+            _put(c, _U32, 4)
+        else:
+            _put(c, self.e_offset, 4)
+        c.extend(self.e_name)
+        c.extend(extra)
+        self.central.extend(c)
+        self.count += 1
+
+    def _begin(self, name: str, method: int, mtime: int, mode: int, is_dir: bool, large: bool) -> None:
+        raw: list[int] = self._check_name(name)
+        if method != METHOD_STORED and method != METHOD_DEFLATE:
+            raise ValueError("zip: unsupported compression method " + str(method))
+        self.e_name = raw
+        self.e_method = method
+        self.e_flags = 0
+        if not is_ascii(raw):
+            self.e_flags = 2048
+        dt: list[int] = dos_datetime(mtime)
+        self.e_time = dt[0]
+        self.e_date = dt[1]
+        self.e_mtime = mtime
+        kind: int = _UNIX_FILE
+        if is_dir:
+            kind = _UNIX_DIR
+        if (mode & _UNIX_TYPE) == 0:
+            self.e_mode = mode | kind
+        else:
+            self.e_mode = mode
+        self.e_large = large or self.force_zip64
+        self.e_crc = 0
+        self.e_usize = 0
+        self.e_csize = 0
+        self.e_offset = self.offset
+
+    # ------------------------------------------------------------- public ---
+
+    def add(self, name: str, data: list[int], method: int, mtime: int, mode: int) -> list[int]:
+        """One complete file entry. `mode` is the Unix mode (permission bits, optionally with type bits; 0 means 0o644).
+
+        The data is compressed here, so the bytes come back in one piece with the sizes in the
+        local header. A file larger than 4 GiB is written with ZIP64 fields automatically.
+        """
+        m: int = mode
+        if m == 0:
+            m = 420
+        self._begin(name, method, mtime, m, False, False)
+        payload: list[int] = data
+        if method == METHOD_DEFLATE:
+            d: Deflater = deflater(self.level)
+            payload = d.feed(data)
+            payload.extend(d.finish())
+        self.e_crc = crc32_update(0, data)
+        self.e_usize = len(data)
+        self.e_csize = len(payload)
+        if self.e_usize > _SIZE_LIMIT or self.e_csize > _SIZE_LIMIT:
+            self.e_large = True
+        out: list[int] = self._local(self.e_large, False, self.e_crc, self.e_csize, self.e_usize)
+        out.extend(payload)
+        self._record()
+        self.offset += len(out)
+        return out
+
+    def add_dir(self, name: str, mtime: int, mode: int) -> list[int]:
+        """A directory entry (a trailing `/` is added when missing). `mode` 0 means 0o755."""
+        full: str = name
+        if not full.endswith("/"):
+            full = full + "/"
+        m: int = mode
+        if m == 0:
+            m = 493
+        self._begin(full, METHOD_STORED, mtime, m, True, False)
+        out: list[int] = self._local(self.e_large, False, 0, 0, 0)
+        self._record()
+        self.offset += len(out)
+        return out
+
+    def begin_file(self, name: str, method: int, mtime: int, mode: int, large: bool) -> list[int]:
+        """Start a streaming file entry; feed it with `write` and close it with `end_file`."""
+        m: int = mode
+        if m == 0:
+            m = 420
+        self._begin(name, method, mtime, m, False, large)
+        self.e_flags = self.e_flags | 8
+        self.e_defl = deflater(self.level)
+        self.open_entry = True
+        out: list[int] = self._local(self.e_large, True, 0, 0, 0)
+        self.offset += len(out)
+        return out
+
+    def write(self, data: list[int]) -> list[int]:
+        """Bytes of the open entry; returns the (compressed) bytes to append."""
+        if not self.open_entry:
+            raise ValueError("zip: no entry is open")
+        self.e_crc = crc32_update(self.e_crc, data)
+        self.e_usize += len(data)
+        out: list[int] = []
+        if self.e_method == METHOD_DEFLATE:
+            out = self.e_defl.feed(data)
+        else:
+            out = data[:]
+        self.e_csize += len(out)
+        if not self.e_large and (self.e_usize > _SIZE_LIMIT or self.e_csize > _SIZE_LIMIT):
+            raise ValueError("zip: entry passed 4 GiB; declare it large when it is begun")
+        self.offset += len(out)
+        return out
+
+    def end_file(self) -> list[int]:
+        """Finish the open entry: the last compressed bytes and the data descriptor."""
+        if not self.open_entry:
+            raise ValueError("zip: no entry is open")
+        out: list[int] = []
+        if self.e_method == METHOD_DEFLATE:
+            out = self.e_defl.finish()
+            self.e_csize += len(out)
+        if not self.e_large and (self.e_usize > _SIZE_LIMIT or self.e_csize > _SIZE_LIMIT):
+            raise ValueError("zip: entry passed 4 GiB; declare it large when it is begun")
+        out.extend([80, 75, 7, 8])
+        _put(out, self.e_crc, 4)
+        if self.e_large:
+            _put(out, self.e_csize, 8)
+            _put(out, self.e_usize, 8)
+        else:
+            _put(out, self.e_csize, 4)
+            _put(out, self.e_usize, 4)
+        self._record()
+        self.open_entry = False
+        self.offset += len(out)
+        return out
+
+    def finish(self, comment: str) -> list[int]:
+        """The central directory and the end record; the archive is complete after this."""
+        if self.done:
+            raise ValueError("zip: the archive is finished")
+        if self.open_entry:
+            raise ValueError("zip: an entry is still open")
+        note: list[int] = utf8_encode(comment)
+        if len(note) > _U16:
+            raise ValueError("zip: the archive comment is too long")
+        self.done = True
+        out: list[int] = self.central[:]
+        cd_offset: int = self.offset
+        cd_size: int = len(self.central)
+        records: int = self.count
+        need64: bool = self.force_zip64 or records >= _U16 or cd_size >= _U32 or cd_offset >= _U32
+        if need64:
+            end64: int = cd_offset + cd_size
+            out.extend([80, 75, 6, 6])
+            _put(out, 44, 8)
+            _put(out, 45, 2)
+            _put(out, 45, 2)
+            _put(out, 0, 4)
+            _put(out, 0, 4)
+            _put(out, records, 8)
+            _put(out, records, 8)
+            _put(out, cd_size, 8)
+            _put(out, cd_offset, 8)
+            out.extend([80, 75, 6, 7])
+            _put(out, 0, 4)
+            _put(out, end64, 8)
+            _put(out, 1, 4)
+            records = _U16
+            cd_size = _U32
+            cd_offset = _U32
+        out.extend([80, 75, 5, 6])
+        _put(out, 0, 2)
+        _put(out, 0, 2)
+        _put(out, records, 2)
+        _put(out, records, 2)
+        _put(out, cd_size, 4)
+        _put(out, cd_offset, 4)
+        _put(out, len(note), 2)
+        out.extend(note)
+        self.offset += len(out)
+        return out
+
+
+def build_zip(names: list[str], bodies: list[list[int]], method: int, mtime: int) -> list[int]:
+    """Convenience: a whole archive in memory from parallel lists of names and file bodies."""
+    w: ZipWriter = ZipWriter(False, -1)
+    out: list[int] = []
+    for i in range(len(names)):
+        out.extend(w.add(names[i], bodies[i], method, mtime, 0))
+    out.extend(w.finish(""))
+    return out
