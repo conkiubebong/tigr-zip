@@ -10,13 +10,16 @@ names that would leave it (zip-slip).
 Needs the `zip_sys` module: Windows by default; a Linux program supplies a one-line `zip_sys.tg`
 with `from zip_sys_linux import *` next to its sources.
 
+The implementation lives in this package folder because DaoMai looks for `zip_sys` next to the importing
+file first: a program can then replace the system layer through its own `zip_sys.tg`.
+
 Supported: single-disk archives, stored and DEFLATE entries, ZIP64 (end record, locator, entry
 extra field), UTF-8 names (flag bit 11, otherwise valid UTF-8 or Latin-1), data descriptors,
 archives with data in front (self-extractors), Unix modes and Unix timestamps. Refused with
 ValueError: encryption, other compression methods, multi-disk archives.
 
 Written from the PKWARE APPNOTE; Go archive/zip (base offset, ZIP64 rules) and the Rust zip crate
-(`enclosed_name` rule) were the references, see README (Origin).
+(`enclosed_name` rule) were the references, see docs/origin.md.
 """
 
 from crc32 import crc32_update

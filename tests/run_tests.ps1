@@ -21,6 +21,8 @@ foreach ($sibling in 'tigr-deflate', 'tigr-checksums', 'tigr-bytesutil') {
     $dir = Join-Path $parent $sibling
     if (Test-Path $dir) { $paths += @('--path', $dir) }
 }
+# tigr-deflate keeps the encoder (import deflate_encoder) inside deflate\ on its main branch.
+$paths += @('--path', (Join-Path $parent 'tigr-deflate\deflate'))
 $paths += @('--path', (Join-Path $parent 'tigr-checksums\checksums\exports'), '--path', (Join-Path $parent 'tigr-bytesutil\bytes_utils\exports'))
 $linuxPaths = @('--path', (Join-Path $root 'tests\select_linux')) + $paths
 $spec = Join-Path $root 'tests\golden\spec.tsv'
@@ -52,6 +54,9 @@ if (-not $NoRust) {
 Write-Host '== test_zip (windows-x64)'
 & $Daomai build (Join-Path $root 'tests\test_zip.tg') @paths --release -o "$tmp\test_zip.exe"
 if ($LASTEXITCODE -ne 0) { $fail++ } else { Push-Location $tmp; & "$tmp\test_zip.exe"; Step 'test_zip' $LASTEXITCODE; Pop-Location }
+
+Write-Host '== test_package'
+& $Daomai run @paths (Join-Path $root 'tests\test_package.tg'); Step 'test_package' $LASTEXITCODE
 
 # ---- 2. golden on Windows
 Write-Host '== golden (windows-x64)'

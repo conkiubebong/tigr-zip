@@ -1,105 +1,45 @@
 # tigr-zip
 
-Read and write ZIP archives in Tigr: sans-IO writer (stored and DEFLATE, ZIP64, data descriptors), file-backed reader with streaming extraction and zip-slip protection, and an in-memory reader. Works on Windows and Linux.
+ZIP archives for Tigr: a writer (stored and DEFLATE, data descriptors, UTF-8 names, ZIP64), a file-backed reader that never loads the whole archive, streaming extraction with zip-slip protection, and an in-memory reader. Tested on Windows x64 and Linux x64.
 
 ## Install
 
-```
+```sh
 daomai install tigr-zip
 ```
 
+Depends on tigr-deflate, tigr-checksums and tigr-bytesutil.
+
 ## Quick start
 
+Save as `app.tg`, then `daomai build app.tg -o app.exe`.
+
 ```tigr
-import zip_file
-import zip_reader
-import zip_writer
+from zip_file import ZipFile, ZipFileWriter
 
-# List entries in an in-memory archive
-entries: list[zip_reader.ZipEntry] = zip_reader.list_entries(archive_bytes)
-for e in entries:
-    print(e.name)
+def main() -> None:
+    w: ZipFileWriter = ZipFileWriter("out.zip", False, -1)
+    w.add_bytes("hello.txt", [104, 105], 8, 1700000000, 0)
+    w.close("")
 
-# Open a ZIP file on disk and extract it
-zf: zip_file.ZipFile = zip_file.ZipFile()
-zf.open("archive.zip")
-ex: zip_file.Extractor = zip_file.Extractor(zf, "output/")
-ex.extract_all()
+    zf: ZipFile = ZipFile("out.zip")
+    print(zf.read(zf.find("hello.txt"), 1048576))    # [104, 105]
+    zf.close()
 
-# Open a ZIP from bytes in memory
-zf2: zip_file.ZipFile = zip_file.open_bytes(archive_bytes)
-
-# Create a ZIP archive in memory
-w: zip_writer.ZipWriter = zip_writer.ZipWriter()
-out: list[int] = w.add("hello.txt", zip_writer.METHOD_STORED, 0, file_bytes)
-out = out + w.finish()
+main()
 ```
 
-## API
+On Linux, add a one-line `zip_sys.tg` next to your program; see [Platforms](zip/docs/platforms.md).
 
-### `list_entries(data: list[int]) -> list[ZipEntry]`
-Read all central directory entries from an in-memory archive without strict validation.
+## Imports
 
-### `find_entry_index(entries: list[ZipEntry], name: str) -> int`
-Return the index of the first entry whose name matches, or `-1`.
+| Import | Gives | Page |
+|---|---|---|
+| `zip_file` | `ZipFile`, `EntryReader`, `Extractor`, `extract_zip`, `ZipFileWriter` | [Reading](zip/docs/reading.md), [Extracting](zip/docs/extracting.md), [Writing](zip/docs/writing.md) |
+| `zip_writer` | `ZipWriter`, `build_zip` (no file access) | [Writing](zip/docs/writing.md) |
+| `zip_reader` | list and extract from a byte list | [In-memory reader](zip/docs/in-memory.md) |
+| `zip_safe`, `zip_text` | name safety rules, UTF-8 helpers | [Names and text](zip/docs/names.md) |
+| `zip_sys`, `zip_sys_linux` | the file layer (Windows, Linux) | [Platforms](zip/docs/platforms.md) |
+| `zip` | everything portable above (reader, writer, names, text); in the source tree, not yet in a release | [Documentation index](zip/docs/README.md) |
 
-### `extract_raw(data: list[int], local_offset: int, comp_size: int) -> list[int]`
-Copy a raw (compressed) entry payload by its local header offset.
-
-### `find_eocd(data: list[int]) -> int`
-Find the end-of-central-directory record offset, or `-1`.
-
-### `ZipEntry`
-Central directory record fields: `name`, `method`, `comp_size`, `uncomp_size`, `crc32`, `local_offset`, `flags`.
-
-### `ZipFile`
-File-backed reader: never loads the whole archive. Call `open(path)`, then iterate `entries` for `ZipFileEntry` objects. Use `open_bytes(data)` to open an in-memory archive.
-
-### `open_bytes(data: list[int]) -> ZipFile`
-Open an in-memory archive as a `ZipFile`.
-
-### `extract_zip(path: str, dest: str) -> None`
-Extract all entries of the archive at `path` into the directory `dest`.
-
-### `ZipFileEntry`
-One central directory record from a `ZipFile`, with extended ZIP64 and Unix metadata.
-
-### `EntryReader`
-Streaming decompressor for a single `ZipFileEntry`. Decompresses in pieces and verifies CRC-32 and sizes at the end.
-
-### `Extractor`
-Writes entries from a `ZipFile` below a destination folder, refusing names that would escape it (zip-slip protection).
-
-### `ZipWriter`
-Sans-IO ZIP writer. All methods return the bytes to append to the archive.
-
-- `add(name: str, method: int, unix_time: int, data: list[int]) -> list[int]` — write a complete entry.
-- `begin_file(name: str, method: int, unix_time: int, large: bool) -> list[int]` — start a streaming entry.
-- `write(data: list[int]) -> list[int]` — feed data to the current streaming entry.
-- `end_file() -> list[int]` — finalise the current streaming entry with a data descriptor.
-- `finish() -> list[int]` — write the central directory and end record.
-
-### `ZipFileWriter`
-File-backed `ZipWriter` that writes directly to a file.
-
-### `dos_datetime(unix: int) -> list[int]`
-Convert a Unix timestamp to MS-DOS `[time, date]` format (2-second resolution).
-
-### `unix_from_dos(dos_time: int, dos_date: int) -> int`
-Convert an MS-DOS date/time pair to a Unix timestamp (UTC).
-
-### Constants
-`METHOD_STORED` (0), `METHOD_DEFLATE` (8).
-
-## Platforms
-
-The file-backed reader (`ZipFile`, `Extractor`) needs the `zip_sys` layer. On Linux, place a one-line `zip_sys.tg` with `from zip_sys_linux import *` next to your sources.
-
-| Platform | Status |
-|----------|--------|
-| Windows x64 | ✅ |
-| Linux x64 | ✅ |
-| Android ARM64 | ❌ |
-
-## License
-MIT or Apache-2.0 — see LICENSE files.
+Full index: [zip/docs/README.md](zip/docs/README.md). Licence: MIT or Apache-2.0.

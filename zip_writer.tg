@@ -12,7 +12,7 @@ A streaming entry cannot grow into ZIP64 after its header is out, so declare `la
 it may reach 4 GiB; a normal entry that crosses the limit raises ValueError.
 
 Written from the PKWARE APPNOTE 6.3.10 and cross-checked against Go archive/zip and the Rust zip
-crate (see README, Origin).
+crate (see zip/docs/origin.md).
 """
 
 from crc32 import crc32_update

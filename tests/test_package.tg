@@ -1,0 +1,19 @@
+"""The main import `zip` re-exports the portable API (runs with `daomai run`)."""
+
+from zip import (
+    ZipWriter, METHOD_DEFLATE, build_zip, list_entries, extract_entry_checked, enclosed_name, utf8_encode,
+)
+
+
+def main() -> None:
+    w: ZipWriter = ZipWriter(False, -1)
+    data: list[int] = w.add("a.txt", utf8_encode("hello"), METHOD_DEFLATE, 1700000000, 0)
+    data.extend(w.finish(""))
+    assert list_entries(data)[0].name == "a.txt"
+    assert extract_entry_checked(data, "a.txt", 5) == utf8_encode("hello")
+    assert len(list_entries(build_zip(["x"], [[1]], 0, 0))) == 1
+    assert enclosed_name("../x") == ""
+    print("PASS package import")
+
+
+main()

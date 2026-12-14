@@ -1,0 +1,17 @@
+"""ZIP archives: the portable part of tigr-zip.
+
+Re-exports the in-memory reader (`zip_reader`), the sans-IO writer (`zip_writer`), the name safety
+rules (`zip_safe`) and the text helpers (`zip_text`). None of them calls the operating system.
+
+The file-backed classes (`ZipFile`, `Extractor`, `ZipFileWriter`, ...) need a system layer and stay
+in `zip_file`. See docs/README.md.
+"""
+
+from zip_reader import (
+    ZipEntry, EocdInfo, find_eocd, parse_eocd, list_entries, find_entry_index, extract_raw,
+    extract_entry_checked, extract_entry, verify_stored_crc, wrap_as_gzip, list_entries_hex,
+    extract_entry_hex, u16le, u32le, match_sig, bytes_to_ascii, ascii_str_to_bytes, compute_crc32,
+)
+from zip_writer import ZipWriter, build_zip, dos_datetime, METHOD_STORED, METHOD_DEFLATE
+from zip_safe import clean_components, enclosed_name, safe_join, link_is_safe
+from zip_text import utf8_encode, utf8_decode, is_ascii, is_valid_utf8, latin1_decode
