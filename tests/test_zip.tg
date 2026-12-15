@@ -1,4 +1,4 @@
-"""tigr-zip 0.2 unit tests: writer, file-backed reader, ZIP64, streaming, errors, zip-slip, files on disk.
+"""tigr_zip 0.2 unit tests: writer, file-backed reader, ZIP64, streaming, errors, zip-slip, files on disk.
 
 Build and run natively (the file layer uses FFI, so `daomai run` cannot execute it):
     daomai build tests/test_zip.tg --path . --path <deps> -o test_zip && ./test_zip
@@ -436,7 +436,7 @@ def main() -> int:
     test_extract_limits()
     test_files()
     test_big_range()
-    print("tigr-zip: " + str(checks[0]) + " checks passed (" + SYS_NAME + ")")
+    print("tigr_zip: " + str(checks[0]) + " checks passed (" + SYS_NAME + ")")
     return 0
 
 

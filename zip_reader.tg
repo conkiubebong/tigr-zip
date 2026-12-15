@@ -168,37 +168,37 @@ def _descriptor_matches(data: list[int], offset: int, entry: ZipEntry) -> bool:
 
 def _checked_raw(data: list[int], entry: ZipEntry) -> list[int]:
     if entry.comp_size == 4294967295 or entry.uncomp_size == 4294967295 or entry.local_offset == 4294967295:
-        raise ValueError("tigr-zip: ZIP64 entry is unsupported")
+        raise ValueError("tigr_zip: ZIP64 entry is unsupported")
     start: int = _payload_start(data, entry.local_offset, entry.comp_size, entry.data_limit)
     if start < 0:
-        raise ValueError("tigr-zip: invalid local header or payload bounds")
+        raise ValueError("tigr_zip: invalid local header or payload bounds")
     offset: int = entry.local_offset
     if u16le(data, offset + 8) != entry.method or u16le(data, offset + 6) != entry.flags:
-        raise ValueError("tigr-zip: local header differs from the directory")
+        raise ValueError("tigr_zip: local header differs from the directory")
     local_name: str = bytes_to_ascii(data, offset + 30, u16le(data, offset + 26))
     if entry.name != local_name:
-        raise ValueError("tigr-zip: local name differs from the directory")
+        raise ValueError("tigr_zip: local name differs from the directory")
     end: int = start + entry.comp_size
     if (entry.flags & 8) != 0:
         if not _descriptor_matches(data, end, entry):
             if not match_sig(data, end, 80, 75, 7, 8) or not _descriptor_matches(data, end + 4, entry):
-                raise ValueError("tigr-zip: invalid data descriptor")
+                raise ValueError("tigr_zip: invalid data descriptor")
     elif u32le(data, offset + 14) != entry.crc32 or u32le(data, offset + 18) != entry.comp_size or u32le(data, offset + 22) != entry.uncomp_size:
-        raise ValueError("tigr-zip: local size or CRC differs from the directory")
+        raise ValueError("tigr_zip: local size or CRC differs from the directory")
     return data[start:end]
 
 
 def _decode(raw: list[int], method: int, expected_size: int, expected_crc: int) -> list[int]:
     if method == 0:
         if len(raw) != expected_size or crc32(raw) != expected_crc:
-            raise ValueError("tigr-zip: stored size or CRC mismatch")
+            raise ValueError("tigr_zip: stored size or CRC mismatch")
         return raw[:]
     decoded: State = inflate_bytes(raw, 0, expected_size)
     if decoded.pos != len(raw) or len(decoded.out) != expected_size:
-        raise ValueError("tigr-zip: DEFLATE size or boundary mismatch")
+        raise ValueError("tigr_zip: DEFLATE size or boundary mismatch")
     result: list[int] = decoded.out[:]
     if crc32(result) != expected_crc:
-        raise ValueError("tigr-zip: DEFLATE CRC mismatch")
+        raise ValueError("tigr_zip: DEFLATE CRC mismatch")
     return result
 
 
@@ -209,21 +209,21 @@ def extract_entry_checked(data: list[int], name: str, max_output: int) -> list[i
     encryption, sizes beyond the cap or a checksum mismatch.
     """
     if max_output < 0:
-        raise ValueError("tigr-zip: negative output limit")
+        raise ValueError("tigr_zip: negative output limit")
     for byte in data:
         if byte < 0 or byte > 255:
-            raise ValueError("tigr-zip: archive contains a non-byte")
+            raise ValueError("tigr_zip: archive contains a non-byte")
     entries: list[ZipEntry] = _directory(data, find_eocd(data), True)
     index: int = find_entry_index(entries, name)
     if index < 0:
-        raise ValueError("tigr-zip: entry not found or directory invalid")
+        raise ValueError("tigr_zip: entry not found or directory invalid")
     if entries[index].method != 0 and entries[index].method != 8:
-        raise ValueError("tigr-zip: unsupported compression method")
+        raise ValueError("tigr_zip: unsupported compression method")
     # Allow DEFLATE speed hints, data descriptors, and the UTF-8 name flag.
     if (entries[index].flags & 0xF7F1) != 0:
-        raise ValueError("tigr-zip: unsupported entry flags")
+        raise ValueError("tigr_zip: unsupported entry flags")
     if entries[index].uncomp_size > max_output:
-        raise ValueError("tigr-zip: output limit exceeded")
+        raise ValueError("tigr_zip: output limit exceeded")
     raw: list[int] = _checked_raw(data, entries[index])
     return _decode(raw, entries[index].method, entries[index].uncomp_size, entries[index].crc32)
 

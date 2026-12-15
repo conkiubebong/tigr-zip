@@ -1,4 +1,4 @@
-"""ZIP archives: the portable part of tigr-zip.
+"""ZIP archives: the portable part of tigr_zip.
 
 Re-exports the in-memory reader (`zip_reader`), the sans-IO writer (`zip_writer`), the name safety
 rules (`zip_safe`) and the text helpers (`zip_text`). None of them calls the operating system.

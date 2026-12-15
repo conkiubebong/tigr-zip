@@ -1,4 +1,4 @@
-// Golden helper for tigr-zip: writes archives with the Rust zip crate and lists archives.
+// Golden helper for tigr_zip: writes archives with the Rust zip crate and lists archives.
 //
 //   zip_golden write SPEC OUTDIR   writes rust-std.zip, rust-zip64.zip and rust-many.zip (+ .expected listings)
 //   zip_golden list ARCHIVE OUT    writes the canonical listing of a .zip

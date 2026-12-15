@@ -3,7 +3,7 @@
 # (and output) as the historical single-file combined_and_verified.tg, but
 # importing zip_reader.tg instead of inlining it. Run from this directory:
 #
-#   $env:TIGR_PATH = "<new-repos>\tigr-bytesutil;<new-repos>\tigr-checksums"
+#   $env:TIGR_PATH = "<new-repos>\tigr_bytesutil;<new-repos>\tigr_checksums"
 #   tigr run test_zip_reader.tg
 
 from zip_reader import find_eocd, list_entries, extract_entry, verify_stored_crc, bytes_to_ascii

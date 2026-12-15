@@ -1,4 +1,4 @@
-﻿"""Golden helper for tigr-zip, the Tigr side of the comparison with Go and Rust.
+﻿"""Golden helper for tigr_zip, the Tigr side of the comparison with Go and Rust.
 
     golden_tool write SPEC OUTDIR   writes tigr-std.zip tigr-zip64.zip tigr-many.zip with an .expected listing next to each
     golden_tool list ARCHIVE OUT    writes the canonical listing of a .zip

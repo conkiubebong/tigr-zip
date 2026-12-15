@@ -5,7 +5,7 @@ after every call, so the caller decides where they go (a list, a file, a socket)
 entries (`begin_file`, `write`, `end_file`) put their CRC and sizes in a data descriptor after
 the data; `add` writes an entry whose bytes are all at hand with the sizes in the local header.
 
-Methods: stored (0) and DEFLATE (8, through tigr-deflate). Names are written as UTF-8 and flagged
+Methods: stored (0) and DEFLATE (8, through tigr_deflate). Names are written as UTF-8 and flagged
 with the language-encoding bit when they are not ASCII. ZIP64 is used where the format requires
 it (an entry or archive beyond 4 GiB, 65535 or more entries) and everywhere with `force_zip64`.
 A streaming entry cannot grow into ZIP64 after its header is out, so declare `large=True` when

@@ -1,4 +1,4 @@
-"""Throughput of tigr-zip on the real compiler: write and read, stored and DEFLATE, in memory and on disk.
+"""Throughput of tigr_zip on the real compiler: write and read, stored and DEFLATE, in memory and on disk.
 
     bench     (builds 8 MB of data; prints MB/s of uncompressed data)
 """

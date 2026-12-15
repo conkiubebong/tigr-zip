@@ -1,4 +1,4 @@
-// Golden helper for tigr-zip: writes archives with Go's archive/zip and lists archives.
+// Golden helper for tigr_zip: writes archives with Go's archive/zip and lists archives.
 //
 //	zip_golden write SPEC OUTDIR   writes go-std.zip and go-many.zip (+ .expected listings)
 //	zip_golden list ARCHIVE OUT    writes the canonical listing of a .zip

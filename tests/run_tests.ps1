@@ -14,7 +14,7 @@ param([string]$Daomai = $(if ($env:DAOMAI) { $env:DAOMAI } else { 'daomai' }), [
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 $parent = Split-Path $root -Parent
-$tmp = Join-Path ([IO.Path]::GetTempPath()) ('tigr-zip-tests-' + [Guid]::NewGuid().ToString('N'))
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ('tigr_zip-tests-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $paths = @('--path', $root)
 foreach ($sibling in 'tigr_deflate', 'tigr_checksums', 'tigr_bytesutil') {
@@ -88,7 +88,7 @@ if (-not $NoLinux -and (Get-Command wsl -ErrorAction SilentlyContinue)) {
     $drive = $tmp.Substring(0, 1).ToLower(); $wtmp = "/mnt/$drive" + $tmp.Substring(2).Replace('\', '/')
     & $Daomai build (Join-Path $root 'tests\test_zip.tg') @linuxPaths --target=linux --release -o "$tmp\test_zip_linux"
     if ($LASTEXITCODE -ne 0) { $fail++ } else {
-        wsl -- bash -c "mkdir -p /tmp/tigr-zip-lw && cd /tmp/tigr-zip-lw && rm -rf zip_test_work && cp $wtmp/test_zip_linux . && ./test_zip_linux"; Step 'test_zip linux' $LASTEXITCODE
+        wsl -- bash -c "mkdir -p /tmp/tigr_zip-lw && cd /tmp/tigr_zip-lw && rm -rf zip_test_work && cp $wtmp/test_zip_linux . && ./test_zip_linux"; Step 'test_zip linux' $LASTEXITCODE
     }
     & $Daomai build (Join-Path $root 'tests\golden_tool.tg') @linuxPaths --target=linux --release -o "$tmp\golden_tool_linux"
     if ($LASTEXITCODE -ne 0) { $fail++ } else {
