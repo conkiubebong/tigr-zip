@@ -1,14 +1,14 @@
-# tigr-zip
+# tigr_zip
 
 ZIP archives for Tigr: a writer (stored and DEFLATE, data descriptors, UTF-8 names, ZIP64), a file-backed reader that never loads the whole archive, streaming extraction with zip-slip protection, and an in-memory reader. Tested on Windows x64 and Linux x64.
 
 ## Install
 
 ```sh
-daomai install tigr-zip
+daomai install tigr_zip
 ```
 
-Depends on tigr-deflate, tigr-checksums and tigr-bytesutil.
+Depends on tigr_deflate, tigr_checksums and tigr_bytesutil.
 
 ## Quick start
 

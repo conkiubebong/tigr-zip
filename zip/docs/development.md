@@ -29,7 +29,7 @@ File ownership and dependencies: [MODULE_MAP](../MODULE_MAP.md).
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/run_tests.ps1 -Daomai <path to daomai> [-NoLinux] [-NoRust]
 ```
 
-Needs sibling checkouts of `tigr-deflate`, `tigr-checksums` and `tigr-bytesutil`, Go, Cargo (the Rust helper downloads the `zip` crate) and, for the Linux half, WSL.
+Needs sibling checkouts of `tigr_deflate`, `tigr_checksums` and `tigr_bytesutil`, Go and, for the Linux half, WSL. The Rust comparisons need Cargo (the Rust helper downloads the `zip` crate) and are skipped with a message without it.
 
 The script runs:
 

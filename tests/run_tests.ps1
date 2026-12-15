@@ -1,8 +1,8 @@
-# Runs every test of tigr-zip from a clean checkout.
+# Runs every test of tigr_zip from a clean checkout.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 [-Daomai PATH] [-NoLinux] [-NoRust]
 #
-# Needs sibling checkouts of tigr-deflate, tigr-checksums and tigr-bytesutil (or their released versions installed
+# Needs sibling checkouts of tigr_deflate, tigr_checksums and tigr_bytesutil (or their released versions installed
 # under modules/), Go on PATH, and for Rust cargo (set RUSTUP_HOME / CARGO_HOME / PATH for MinGW if needed).
 # 1. tests/test_zip.tg      unit tests (writer, reader, ZIP64, errors, zip-slip, files on disk), native build
 # 2. golden, Windows        archives written by Tigr (std, ZIP64, 70000 entries) listed by Go archive/zip and the Rust
@@ -17,13 +17,10 @@ $parent = Split-Path $root -Parent
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ('tigr-zip-tests-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $paths = @('--path', $root)
-foreach ($sibling in 'tigr-deflate', 'tigr-checksums', 'tigr-bytesutil') {
+foreach ($sibling in 'tigr_deflate', 'tigr_checksums', 'tigr_bytesutil') {
     $dir = Join-Path $parent $sibling
     if (Test-Path $dir) { $paths += @('--path', $dir) }
 }
-# tigr-deflate keeps the encoder (import deflate_encoder) inside deflate\ on its main branch.
-$paths += @('--path', (Join-Path $parent 'tigr-deflate\deflate'))
-$paths += @('--path', (Join-Path $parent 'tigr-checksums\checksums\exports'), '--path', (Join-Path $parent 'tigr-bytesutil\bytes_utils\exports'))
 $linuxPaths = @('--path', (Join-Path $root 'tests\select_linux')) + $paths
 $spec = Join-Path $root 'tests\golden\spec.tsv'
 $fail = 0
@@ -41,8 +38,12 @@ function Step([string]$Name, [int]$Code) { if ($Code -ne 0) { Write-Host "FAILED
 $go = Join-Path $tmp 'go_golden.exe'
 Push-Location (Join-Path $root 'tests\golden\go'); go build -o $go .; Step 'go build' $LASTEXITCODE; Pop-Location
 $rs = $null
+$cargo = if ($env:CARGO) { $env:CARGO } else { 'cargo' }
+if (-not $NoRust -and -not (Get-Command $cargo -ErrorAction SilentlyContinue)) {
+    Write-Host "SKIP  Rust golden comparisons: cargo not found ($cargo)"
+    $NoRust = $true
+}
 if (-not $NoRust) {
-    $cargo = if ($env:CARGO) { $env:CARGO } else { 'cargo' }
     Push-Location (Join-Path $root 'tests\golden\rust')
     & $cargo build --release --target-dir (Join-Path $tmp 'rust-target') 2>&1 | Select-Object -Last 2
     Step 'cargo build' $LASTEXITCODE

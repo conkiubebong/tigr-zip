@@ -1,4 +1,4 @@
-# tigr-zip documentation
+# tigr_zip documentation
 
 | Page | Contents |
 |---|---|

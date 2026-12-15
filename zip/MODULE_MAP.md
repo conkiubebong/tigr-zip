@@ -2,7 +2,7 @@
 
 ## Capabilities
 
-Install `tigr-zip` with `daomai install tigr-zip`. See the [documentation](docs/README.md).
+Install `tigr_zip` with `daomai install tigr_zip`. See the [documentation](docs/README.md).
 
 | Capability | API | Module | Verified targets |
 | --- | --- | --- | --- |
@@ -26,6 +26,6 @@ Install `tigr-zip` with `daomai install tigr-zip`. See the [documentation](docs/
 
 ## Dependencies
 
-- `zip_reader.tg` -> `crc32` (tigr-checksums), `deflate` (tigr-deflate), `hexcodec` (tigr-bytesutil)
-- `zip_writer.tg` -> `crc32`, `deflate_encoder` (tigr-deflate), `zip_text`
+- `zip_reader.tg` -> `crc32` (tigr_checksums), `deflate` (tigr_deflate), `hexcodec` (tigr_bytesutil)
+- `zip_writer.tg` -> `crc32`, `deflate_encoder` (tigr_deflate), `zip_text`
 - `zip/_file.tg` -> `crc32`, `deflate`, `zip_safe`, `zip_text`, `zip_writer`, `zip_sys`

@@ -1,5 +1,5 @@
 {
-  "name": "tigr-zip",
+  "name": "tigr_zip",
   "description": "ZIP archives: sans-IO writer (stored, DEFLATE, descriptors, UTF-8, ZIP64), file-backed reader, streaming extraction with zip-slip protection, in-memory reader.",
   "latest": "v0.2.0",
   "versions": {
@@ -26,6 +26,7 @@
     }
   },
   "imports": [
+    "zip",
     "zip_reader",
     "zip_writer",
     "zip_file",

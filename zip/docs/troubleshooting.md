@@ -11,5 +11,5 @@
 | `zip: the archive expands beyond the allowed total`, `zip: too many entries` | `Extractor.max_total` or `max_entries` |
 | `zip: entry passed 4 GiB; declare it large when it is begun` | pass `large=True` to `begin_file` |
 | `zip: an entry is still open`, `zip: the archive is finished` | writer calls out of order |
-| `tigr-zip: ...` | raised by `extract_entry_checked` in the [in-memory reader](in-memory.md) |
+| `tigr_zip: ...` | raised by `extract_entry_checked` in the [in-memory reader](in-memory.md) |
 | A Linux build tries to use `kernel32.dll` | add the one-line `zip_sys.tg`; see [Platforms](platforms.md) |
