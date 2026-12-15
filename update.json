@@ -1,6 +1,10 @@
 {
   "name": "tigr_zip",
   "description": "ZIP archives: sans-IO writer (stored, DEFLATE, descriptors, UTF-8, ZIP64), file-backed reader, streaming extraction with zip-slip protection, in-memory reader.",
+  "summary": "ZIP archives: writer (stored, DEFLATE, descriptors, UTF-8, ZIP64), file-backed reader, streaming extraction with zip-slip protection, in-memory reader.",
+  "domain": "compression",
+  "use_when": "Use it to create or extract .zip files; for tar archives use tigr_tar. Depends on tigr_deflate, tigr_checksums, tigr_bytesutil.",
+  "keywords": ["zip", "zip64", "deflate", "archive", "unzip", "extract", "zip-slip", "compress"],
   "latest": "v0.3.0",
   "versions": {
     "v0.1.2": {
