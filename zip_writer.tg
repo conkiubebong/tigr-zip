@@ -230,12 +230,13 @@ class ZipWriter:
 
     def _begin(self, name: str, method: int, mtime: int, mode: int, is_dir: bool, large: bool) -> None:
         raw: list[int] = self._check_name(name)
+        ascii_name: bool = is_ascii(raw)
         if method != METHOD_STORED and method != METHOD_DEFLATE:
             raise ValueError("zip: unsupported compression method " + str(method))
         self.e_name = raw
         self.e_method = method
         self.e_flags = 0
-        if not is_ascii(raw):
+        if not ascii_name:
             self.e_flags = 2048
         dt: list[int] = dos_datetime(mtime)
         self.e_time = dt[0]
@@ -266,11 +267,12 @@ class ZipWriter:
         if m == 0:
             m = 420
         self._begin(name, method, mtime, m, False, False)
-        payload: list[int] = data
+        payload: list[int] = data[:]
         if method == METHOD_DEFLATE:
             d: Deflater = deflater(self.level)
             payload = d.feed(data)
-            payload.extend(d.finish())
+            tail: list[int] = d.finish()
+            payload.extend(tail)
         self.e_crc = crc32_update(0, data)
         self.e_usize = len(data)
         self.e_csize = len(payload)
@@ -336,7 +338,8 @@ class ZipWriter:
             self.e_csize += len(out)
         if not self.e_large and (self.e_usize > _SIZE_LIMIT or self.e_csize > _SIZE_LIMIT):
             raise ValueError("zip: entry passed 4 GiB; declare it large when it is begun")
-        out.extend([80, 75, 7, 8])
+        descriptor_magic: list[int] = [80, 75, 7, 8]
+        out.extend(descriptor_magic)
         _put(out, self.e_crc, 4)
         if self.e_large:
             _put(out, self.e_csize, 8)
@@ -366,7 +369,8 @@ class ZipWriter:
         need64: bool = self.force_zip64 or records >= _U16 or cd_size >= _U32 or cd_offset >= _U32
         if need64:
             end64: int = cd_offset + cd_size
-            out.extend([80, 75, 6, 6])
+            zip64_magic: list[int] = [80, 75, 6, 6]
+            out.extend(zip64_magic)
             _put(out, 44, 8)
             _put(out, 45, 2)
             _put(out, 45, 2)
@@ -376,14 +380,16 @@ class ZipWriter:
             _put(out, records, 8)
             _put(out, cd_size, 8)
             _put(out, cd_offset, 8)
-            out.extend([80, 75, 6, 7])
+            locator_magic: list[int] = [80, 75, 6, 7]
+            out.extend(locator_magic)
             _put(out, 0, 4)
             _put(out, end64, 8)
             _put(out, 1, 4)
             records = _U16
             cd_size = _U32
             cd_offset = _U32
-        out.extend([80, 75, 5, 6])
+        end_magic: list[int] = [80, 75, 5, 6]
+        out.extend(end_magic)
         _put(out, 0, 2)
         _put(out, 0, 2)
         _put(out, records, 2)
@@ -401,6 +407,8 @@ def build_zip(names: list[str], bodies: list[list[int]], method: int, mtime: int
     w: ZipWriter = ZipWriter(False, -1)
     out: list[int] = []
     for i in range(len(names)):
-        out.extend(w.add(names[i], bodies[i], method, mtime, 0))
-    out.extend(w.finish(""))
+        piece: list[int] = w.add(names[i], bodies[i], method, mtime, 0)
+        out.extend(piece)
+    finish_piece: list[int] = w.finish("")
+    out.extend(finish_piece)
     return out
