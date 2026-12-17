@@ -5,7 +5,7 @@
   "domain": "compression",
   "use_when": "Use it to create or extract .zip files; for tar archives use tigr_tar. Depends on tigr_deflate, tigr_checksums, tigr_bytesutil.",
   "keywords": ["zip", "zip64", "deflate", "archive", "unzip", "extract", "zip-slip", "compress"],
-  "latest": "v0.3.0",
+  "latest": "v0.3.1",
   "versions": {
     "v0.1.2": {
       "date": "2026-12-11",
@@ -32,6 +32,16 @@
       "url": "https://github.com/conkiubebong/tigr_zip/releases/download/v0.3.0/tigr_zip-v0.3.0.zip",
       "sha256": "314a05a9a364e8ea02208f632df0bb40d1196c3289ea306a75221613e354233e",
       "date": "2026-12-15",
+      "dependencies": {
+        "tigr_bytesutil": "v0.2.0",
+        "tigr_checksums": "v0.3.0",
+        "tigr_deflate": "v0.3.0"
+      }
+    },
+    "v0.3.1": {
+      "url": "https://raw.githubusercontent.com/conkiubebong/tigr_zip/main/releases/tigr_zip-v0.3.1.zip",
+      "sha256": "e52a8d73befbcb519d10b39aa4a7ab8dfb26628e07b52176fd64bcb82efcf594",
+      "date": "2026-12-17",
       "dependencies": {
         "tigr_bytesutil": "v0.2.0",
         "tigr_checksums": "v0.3.0",
